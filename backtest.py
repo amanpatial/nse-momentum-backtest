@@ -10,10 +10,13 @@ Signals use data up to the rebalance close; positions start the next trading day
 
 from __future__ import annotations
 from dataclasses import dataclass, asdict
+import pathlib
 
 import duckdb
 import numpy as np
 import pandas as pd
+
+import paths
 
 
 @dataclass
@@ -29,6 +32,15 @@ class Cfg:
                                  # trailing vol among eligible stocks (0.8 = drop top 20%); 1.0 = off
     vol_window: int = 63       # trading days for trailing annualised volatility
     vol_freq: str = "daily"    # returns used for volatility: "daily" or "weekly" (5-trading-day)
+    segment: str = "all"       # size segment to trade: "all", "large", "mid" or "small"
+    segment_method: str = "official"  # "official": today's NSE Nifty 100 / Midcap 150 / Smallcap 250
+                                      # lists (look-ahead bias); "liquidity": rank by 20d traded value
+                                      # at each review, top 100 / next 150 / rest (point-in-time)
+    market_ema: int = 0        # market filter: hold cash while the index closes below its N-day EMA (0 = off)
+    market_index: str = "nifty50"   # index for the filter: "nifty50" or "nifty500"
+    market_check: str = "daily"     # "daily": act the day after any close below/above the EMA;
+                                    # "monthly": only check at the month-end review
+    cash_rate: float = 0.06    # annual return on cash while out of the market (deposit / liquid fund)
     cost_bps: float = 40.0     # per unit of one-way turnover (fees+STT+impact)
     start: str = "2016-04-01"
     end: str | None = None
@@ -82,14 +94,64 @@ def volatility(px_f: pd.DataFrame, cfg: Cfg) -> pd.DataFrame:
     raise ValueError(f"vol_freq must be 'daily' or 'weekly', got {cfg.vol_freq!r}")
 
 
+SEGMENT_BANDS = {"large": (1, 100), "mid": (101, 250), "small": (251, 10**9)}   # same bands as NSE
+SEGMENTS_CSV = paths.SEGMENTS_CSV       # official lists, written by `python pipeline.py segments`
+_official: dict = {}
+
+
+def official_symbols(segment: str) -> set:
+    """Symbols in one official NSE segment ("large" / "mid" / "small"), read once from SEGMENTS_CSV."""
+    key = (str(SEGMENTS_CSV), segment)
+    if key not in _official:
+        if not pathlib.Path(SEGMENTS_CSV).exists():
+            raise FileNotFoundError(f"{SEGMENTS_CSV} not found: run `python pipeline.py segments`")
+        df = pd.read_csv(SEGMENTS_CSV)
+        _official[key] = set(df.loc[df["segment"] == segment, "symbol"])
+    return _official[key]
+
+
+def in_segment(d, adtv: pd.DataFrame, px: pd.DataFrame, cfg: Cfg) -> pd.Series | None:
+    """Boolean per stock: in cfg.segment on review date d. None when cfg.segment == "all" (no filter).
+    official : today's NSE list (same answer on every date).
+    liquidity: rank priced stocks by 20d average traded value on d; large = 1-100, mid = 101-250,
+               small = 251+. Uses only data known on d, so no look-ahead."""
+    if cfg.segment == "all":
+        return None
+    if cfg.segment not in SEGMENT_BANDS:
+        raise ValueError(f"segment must be all/large/mid/small, got {cfg.segment!r}")
+    if cfg.segment_method == "official":
+        return pd.Series(px.columns.isin(official_symbols(cfg.segment)), index=px.columns)
+    if cfg.segment_method == "liquidity":
+        rank = adtv.loc[d].where(px.loc[d].notna()).rank(ascending=False, method="first")
+        lo, hi = SEGMENT_BANDS[cfg.segment]
+        return (rank >= lo) & (rank <= hi)
+    raise ValueError(f"segment_method must be official/liquidity, got {cfg.segment_method!r}")
+
+
+def market_on(dates: pd.DatetimeIndex, close: pd.Series, cfg: Cfg) -> pd.Series:
+    """True on days the market filter allows holding stocks: index close >= its cfg.market_ema-day EMA.
+    Signal at each close (or only at month-end reviews if market_check == "monthly"); the caller applies it
+    from the next day. Strategy days missing from the index series reuse the last known signal."""
+    ema = close.ewm(span=cfg.market_ema, adjust=False).mean()
+    on = (close >= ema).reindex(dates, method="ffill")
+    if cfg.market_check == "monthly":
+        on = on.where(dates.isin(month_ends(dates))).ffill()
+    elif cfg.market_check != "daily":
+        raise ValueError(f"market_check must be daily/monthly, got {cfg.market_check!r}")
+    return on.fillna(True).astype(bool)
+
+
 def ranked_eligible(d, sig: pd.DataFrame, adtv: pd.DataFrame, px: pd.DataFrame,
                     vol: pd.DataFrame | None, cfg: Cfg) -> pd.Series:
     """Eligible stocks on review date d, sorted by signal (best first).
     Eligible = priced on d, has a signal, 20d ADTV >= min_adtv_cr, and (if the volatility filter
-    is on) trailing vol <= the max_vol_pctile percentile of the liquid stocks' vol on d.
-    A holding that fails the filter is no longer eligible, so it is sold (same as illiquid)."""
+    is on) trailing vol <= the max_vol_pctile percentile of the liquid stocks' vol on d, and in
+    cfg.segment (if not "all"). A holding that fails a filter is no longer eligible, so it is sold."""
     s = sig.loc[d]
     ok = (adtv.loc[d] >= cfg.min_adtv_cr) & s.notna() & px.loc[d].notna()
+    seg = in_segment(d, adtv, px, cfg)
+    if seg is not None:
+        ok &= seg
     if vol is not None and cfg.max_vol_pctile < 1.0:
         v = vol.loc[d]
         cap = v[ok].quantile(cfg.max_vol_pctile)
@@ -116,15 +178,21 @@ def select_holdings(held: set, ranked: list, top_n: int, buffer: int) -> list:
     return keep
 
 
-def run(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg):
-    """Run the monthly momentum backtest; return daily net/gross/benchmark returns and positions."""
+def run(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg, index_close: pd.Series | None = None):
+    """Run the monthly momentum backtest; return daily net/gross/benchmark returns and positions.
+    With cfg.market_ema > 0 the portfolio moves to cash (earning cfg.cash_rate) while the market filter is
+    off; index_close overrides the cached index (used by tests)."""
     px_f, sig, adtv, vol = signals(px, to, cfg)
     ret = px_f.pct_change(fill_method=None)
 
     reb = month_ends(px.index)
     w = pd.DataFrame(np.nan, index=px.index, columns=px.columns)
+    members = pd.DataFrame(np.nan, index=px.index, columns=px.columns)   # segment membership per review
     held: set = set()
     for d in reb:
+        seg = in_segment(d, adtv, px, cfg)
+        if seg is not None:
+            members.loc[d] = seg.astype(float)
         s = ranked_eligible(d, sig, adtv, px, vol, cfg)
         if len(s) < cfg.buffer:
             continue
@@ -132,17 +200,32 @@ def run(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg):
         w.loc[d] = 0.0
         w.loc[d, list(held)] = 1.0 / len(held)  # equal weight, reset each month-end
     pos = w.ffill().fillna(0.0).shift(1).fillna(0.0)  # trade the day after signal
+    first = (pos.abs().sum(axis=1) > 0).idxmax() if pos.abs().values.any() else px.index[0]  # first position
 
-    gross = (pos * ret.fillna(0.0)).sum(axis=1)
+    cash = pd.Series(0.0, index=px.index)
+    if cfg.market_ema:
+        if index_close is None:
+            import ingest
+            index_close = ingest.load_index(cfg.market_index)
+        on = market_on(px.index, index_close, cfg).shift(1, fill_value=True)   # act the day after the signal
+        pos = pos.mul(on.astype(float), axis=0)
+        cash = (1.0 - pos.sum(axis=1)).clip(lower=0.0) * ((1 + cfg.cash_rate) ** (1 / 252) - 1)
+
+    gross = (pos * ret.fillna(0.0)).sum(axis=1) + cash
     turn = pos.diff().abs().sum(axis=1).fillna(0.0)
     net = gross - turn * cfg.cost_bps / 1e4
-    bench = ret.mean(axis=1)  # equal-weight universe, daily rebalanced
+    if cfg.segment == "all":
+        bench = ret.mean(axis=1)  # equal-weight universe, daily rebalanced
+    else:                         # same segment only; membership as of the previous review (no look-ahead)
+        seg_mask = members.ffill().shift(1).fillna(0.0).astype(bool)
+        bench = ret.where(seg_mask).mean(axis=1)
 
     out = pd.DataFrame({"net": net, "gross": gross, "bench": bench, "turnover": turn})
-    invested = pos.abs().sum(axis=1) > 0
-    first = invested.idxmax() if invested.any() else out.index[0]  # first day with a position
+    if cfg.market_ema:
+        out["invested"] = pos.sum(axis=1)       # share of capital in stocks (0 = all cash)
     out = out.loc[max(pd.Timestamp(cfg.start), first):cfg.end]
-    out.insert(3, "buy_hold", buy_and_hold(px, out.index))
+    bh_px = px if cfg.segment == "all" else px.loc[:, seg_mask.loc[out.index[0]]]   # segment at the start
+    out.insert(3, "buy_hold", buy_and_hold(bh_px, out.index))
     return out, pos
 
 

@@ -4,6 +4,7 @@ Default paths come from paths.py (inputs and the database in data/, outputs in r
 
 Option A (single CSV, used for every result in the README), see run_all.sh:
   python pipeline.py download          # fetch + verify data/nifty500_5yr_data.csv (skips if present)
+  python pipeline.py segments          # official large/mid/small cap lists -> data/segments_nse.csv
   python pipeline.py build-csv --csv data/nifty500_5yr_data.csv --corp-actions data/corp_actions.csv
   python pipeline.py check
   python pipeline.py backtest --out results/
@@ -29,6 +30,9 @@ def main():
     """CLI entry point: dispatch universe / fetch / build / check / backtest subcommands."""
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("segments", help="download the official NSE large/mid/small cap lists")
+    p.add_argument("--out", default=str(paths.SEGMENTS_CSV))
 
     p = sub.add_parser("download", help="download and verify the Option A price CSV")
     p.add_argument("--out", default=str(paths.PRICES_CSV))
@@ -74,7 +78,9 @@ def main():
     p.add_argument("--end", default=None)
 
     a = ap.parse_args()
-    if a.cmd == "download":
+    if a.cmd == "segments":
+        ingest.download_segments(a.out)
+    elif a.cmd == "download":
         ingest.download_prices_csv(a.out, force=a.force)
     elif a.cmd == "universe":
         sel = universe.select(a.constituents, a.start_rank, a.end_rank, a.out)

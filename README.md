@@ -18,6 +18,13 @@ All figures carry survivorship bias and cover a short, mostly bullish period; se
 A 10-year test (2017-2026, incl. the 2020 crash) is in [section 6.6](#66-ten-year-test-yahoo-finance-data-2017-2026):
 momentum still beat buy and hold, with deeper drawdowns (about -49%) and a larger survivorship bias.
 
+> **Read this before trusting the numbers above.** Run on the companies that were *actually* in the Nifty 500
+> in 2015, followed to 2026 including later bankruptcies and delistings
+> ([section 6.9](#69-point-in-time-universe-the-2015-index-list-followed-to-2026)), the same strategy made
+> **8.9% a year vs 14.5% for buy and hold** (2017-2026, 12 bps) and trailed the Nifty 500 index. Most of the
+> headline return comes from survivorship bias. The volatility filter and a 200-day EMA market filter
+> ([section 6.10](#610-market-filter-go-to-cash-below-the-200--100-day-ema)) lift it to about 15% a year.
+
 ![Dashboard overview: headline numbers and growth of Rs 1 crore vs buy and hold](docs/images/overview.png)
 *The interactive dashboard (`streamlit run dashboard.py`); more screenshots in [Dashboard](#dashboard).*
 
@@ -33,7 +40,7 @@ python3 -m venv .venv
 source .venv/bin/activate              # Windows: .venv\Scripts\activate
 pip install --upgrade pip
 pip install -r requirements.txt
-python -m pytest tests/        # no data or network needed; all 13 tests should pass
+python -m pytest tests/        # no data or network needed; all 20 tests should pass
 ```
 
 **Download the data, build the database and reproduce every result in this README** (about a minute
@@ -100,12 +107,20 @@ Troubleshooting:
 - **Trades:** filter any trade log by stock, exit reason and date; P&L distribution, holding period vs
   return, best/worst stocks; download the filtered CSV.
 - **Experiments:** costs, volatility-filter heatmap, stop-loss, lookback / review-frequency variants.
-- **Run a backtest:** change lookback, portfolio size, buffer, cost, liquidity and volatility filter, and
-  rerun `backtest.run()` on `data/smallcap.duckdb` (a few seconds), compared with the default rules.
+- **Experiments** also has a live **Market filter (EMA)** tab: no filter vs 200 / 100-day EMA, checked daily
+  or monthly, with a chart of when the strategy was in cash (section 6.10).
+- **Segments:** the strategy run separately on large, mid and small caps, each against buy and hold of the
+  same segment; switch between official NSE lists and a point-in-time liquidity rank (see section 6.7).
+- **vs Nifty 500:** daily out/under-performance against the Nifty 500 index: growth, relative performance,
+  rolling 1-year gap, up-day vs down-day behaviour, daily-gap histogram, monthly heatmap (section 6.8).
+- **Run a backtest:** change lookback, portfolio size, buffer, cost, liquidity, volatility filter,
+  market-cap segment and market filter, and rerun `backtest.run()` (a few seconds), compared with the
+  default rules.
 
 The dashboard only reads `results/` and the database; it never changes them. Follows your light/dark theme.
-A **Dataset** selector in the sidebar switches every page between the main data and the optional 10-year
-data (after `DATASET=10y ./run_all.sh`; see section 6.6).
+A **Dataset** selector in the sidebar switches every page between the three datasets: main (2021-2026),
+10-year (2017-2026, `DATASET=10y ./run_all.sh`, section 6.6) and point-in-time 2015 list (2015-2026,
+`DATASET=pit2015 ./run_all.sh`, section 6.9).
 
 **Screenshots:**
 
@@ -116,6 +131,8 @@ data (after `DATASET=10y ./run_all.sh`; see section 6.6).
 | ![Trades page](docs/images/trades.png) | ![Volatility-filter heatmap](docs/images/experiments-volfilter.png) |
 | **Experiments:** lookback & review-frequency variants | **Run a backtest:** custom rules vs defaults (here: vol filter 10%, 12 bps) |
 | ![Lookback variants](docs/images/experiments-variants.png) | ![Run a backtest page](docs/images/run-backtest.png) |
+| **Segments:** large / mid / small caps vs their own buy & hold | |
+| ![Market-cap segments page](docs/images/segments.png) | |
 
 ## 2. Project layout
 
@@ -137,6 +154,8 @@ docs/images/                          dashboard screenshots used in this README
 | `ingest.py` | Price-data download (checksum-verified), data loading, NSE bhavcopy fetch, corporate-action adjustment, data checks |
 | `universe.py` | Universe selection by market-cap rank (Option B) |
 | `nifty500_downloader.py` | Optional: download ~10 years of Nifty 500 prices from Yahoo Finance into the CSV format `build-csv` reads (needs `pip install yfinance`; not used by `run_all.sh`) |
+| `pit_universe.py` | Builds the point-in-time dataset: the 2015 Nifty 500 list, renamed tickers, Yahoo prices, delisted companies from NSE files (section 6.9) |
+| `index_compare.py` | Daily out/under-performance vs the Nifty 500 index (section 6.8) |
 | `backtest.py` | Strategy rules, volatility filter, benchmarks, stats; shared helpers (`signals`, `month_ends`, `stats_row`, `add_trade_pnl`) used by every other engine |
 | `costs.py` | Zerodha delivery charges calculator (justifies `--cost-bps`) |
 | `export_trades.py` | Trade log of the main backtest (one row per buy -> sell) |
@@ -146,10 +165,11 @@ docs/images/                          dashboard screenshots used in this README
 | `run_all.sh` | Rebuilds the database and regenerates every result |
 | `dashboard.py` | Interactive web dashboard over `results/` (see [Dashboard](#dashboard)) |
 | `data/corp_actions.csv` | Reviewed split / bonus / demerger adjustments used for the Option A build |
-| `tests/test_rules.py` | Selection rule (buffer band) and volatility filter |
+| `tests/test_rules.py` | Selection rule (buffer band), volatility filter, market-cap segments, EMA market filter |
 | `tests/test_csv_loader.py` | Single-CSV loader: split detection and adjustment, ticker cleanup |
 | `tests/test_synthetic_pipeline.py` | End-to-end on synthetic NSE files: parse, rename, adjust, build, backtest |
 | `tests/test_download.py` | Checksum-verified data download (offline, via local file URLs) |
+| `tests/test_index_compare.py` | Strategy-vs-index day alignment and streak logic |
 
 ## 3. Strategy rules (`backtest.py`)
 
@@ -176,7 +196,7 @@ docs/images/                          dashboard screenshots used in this README
 
 ## 4. Data
 
-### Option A: IITKGP Nifty 500 CSV (Jun 2021 - Jun 2026), used for all results except section 6.6
+### Option A: IITKGP Nifty 500 CSV (Jun 2021 - Jun 2026), the headline results and sections 6.1-6.5
 ```bash
 python pipeline.py build-csv --corp-actions data/corp_actions.csv   # reads data/nifty500_5yr_data.csv
 python pipeline.py check                                           # lists remaining >30% daily moves
@@ -199,7 +219,7 @@ it for these results; it wrongly "adjusts" the genuine price falls.
 Optional: `--universe data/universe.csv` (column `symbol`) restricts to a subset, e.g. the lower half of the 500
 by traded value, to approximate small caps.
 
-### Option B: NSE bhavcopy 2015 to date (needs access to nsearchives.nseindia.com; not tested live)
+### Option B: NSE bhavcopy 2015 to date (needs access to nsearchives.nseindia.com)
 ```bash
 python pipeline.py universe --constituents nifty500_2016.csv      # ranks 251-600 -> data/universe.csv
 python pipeline.py fetch --start 2015-01-01 --end 2026-11-20      # -> data/raw/
@@ -218,6 +238,18 @@ DATASET=10y ./run_all.sh          # builds data/nifty500_10y.duckdb with the rev
 Yahoo prices include dividends but still had unadjusted splits and glitches; `data/corp_actions_10y.csv`
 and `data/bad_rows_10y.csv` hold the reviewed fixes (see section 6.6). Yahoo revises prices over time, so a
 fresh download can differ slightly.
+
+### Option D: point-in-time universe, the 2015 Nifty 500 list (used in sections 6.9 and 6.10)
+```bash
+pip install yfinance
+python pit_universe.py            # ~45 s Yahoo + ~30 min NSE daily files the first time -> data/nifty500_pit2015_prices.csv
+DATASET=pit2015 ./run_all.sh      # builds data/nifty500_pit2015.duckdb with the reviewed fixes -> results/pit2015/
+```
+The list is NSE's CNX 500 as published on 2015-03-25 (Internet Archive copy; no 2016/2017 copy survives).
+All 500 companies are covered: 422 from Yahoo (58 under renamed tickers, via NSE's symbol-change file) and
+78 delisted / merged / bankrupt ones from NSE's own daily bhavcopy files (Option B fetch, now run live for
+2015-2026: 2,881 trading days). Reviewed fixes: `data/corp_actions_pit2015.csv` (29 splits, bonuses and
+demergers, each with a reason; two marked ASSUMED) and `data/bad_rows_pit2015.csv` (stale quotes).
 
 ## 5. Command reference
 
@@ -238,6 +270,12 @@ python pipeline.py backtest --out results/ [options]       # --db defaults to da
 | `--max-vol-pctile` | 1.0 | Volatility filter; 0.9 = drop the 10% most volatile, 1.0 = off |
 | `--vol-window` | 63 | Trading days for volatility |
 | `--vol-freq` | daily | `daily` or `weekly` returns for volatility |
+| `--segment` | all | Trade only `large`, `mid` or `small` caps (benchmarks use the same segment) |
+| `--segment-method` | official | `official` (today's NSE lists, needs `python pipeline.py segments`) or `liquidity` (point-in-time rank by traded value) |
+| `--market-ema` | 0 | Market filter: hold cash while the index is below its N-day EMA (e.g. 200 or 100; 0 = off) |
+| `--market-index` | nifty50 | Index for the filter: `nifty50` or `nifty500` (downloaded from Yahoo and cached in `data/`) |
+| `--market-check` | daily | `daily` (act the day after any close across the EMA) or `monthly` (only at month-end reviews) |
+| `--cash-rate` | 0.06 | Annual return on cash while out of the market |
 | `--start` / `--end` | 2016-04-01 / none | Date range (first review is when data allows) |
 
 Outputs in `--out`:
@@ -256,6 +294,9 @@ Outputs in `--out`:
 | `python sweep.py costs` | `--costs 12 20 40` | `results/sweeps/costs.csv` |
 | `python sweep.py volfilter` | `--pctiles ... --windows ... --freqs ...` | `results/sweeps/volfilter.csv` |
 | `python costs.py` | `--order 500000 --slippage-bps 9` | printed breakdown |
+| `python index_compare.py` | `--max-vol-pctile`, `--refresh-index` | `results/index_compare/` (daily, yearly CSV + summary) |
+| `python pipeline.py segments` | | `data/segments_nse.csv` (official large / mid / small lists) |
+| `python pit_universe.py` | | `data/nifty500_pit2015_prices.csv` (Option D) |
 
 ## 6. Experiment log
 
@@ -466,20 +507,150 @@ Reproduce everything (database, all experiments, trade logs) after downloading t
 `DATASET=10y ./run_all.sh` writes the full result set to `results/10y/`. In the dashboard, pick
 **10 years** in the sidebar's *Dataset* selector to explore it (every page, including *Run a backtest*).
 
-### 6.7 Ideas not yet tested
+### 6.7 Market-cap segments
+
+The strategy run on one size segment at a time (top 20 of that segment, sell below rank 30), each against
+buy and hold **of the same segment**. Size can be classified two ways (dashboard: *Segments* page; CLI:
+`--segment` / `--segment-method`):
+- **Official NSE lists:** Large = Nifty 100, Mid = Nifty Midcap 150, Small = Nifty Smallcap 250
+  (`data/segments_nse.csv`, from `python pipeline.py segments`). These are *today's* lists applied to the
+  whole history, so they have look-ahead bias.
+- **Point-in-time liquidity rank:** at each review, rank stocks by 20-day average traded value; top 100 =
+  large, next 150 = mid, rest = small. Uses only data known on the day, but traded value is a proxy for size.
+
+CAGR at 12 bps, no volatility filter (in brackets: buy and hold of the same segment):
+
+| Segment | Main, official | Main, liquidity rank | 10-year, official | 10-year, liquidity rank |
+|---|---|---|---|---|
+| All stocks | 33.2% (28.3%) | 33.2% (28.3%) | 39.5% (23.7%) | 39.5% (23.7%) |
+| Large cap | 35.2% (29.2%) | 20.2% (14.4%) | 32.5% (23.0%) | 19.4% (17.3%) |
+| Mid cap | 27.0% (28.4%) | 28.3% (23.4%) | 26.0% (21.5%) | 37.9% (20.8%) |
+| Small cap | 42.1% (29.4%) | 49.6% (38.6%) | 41.4% (25.4%) | 44.8% (32.3%) |
+
+Max drawdown, small cap: -29.9% / -22.1% (main), -54.3% / -57.0% (10-year).
+
+What it shows:
+- **Small caps are where momentum works best**, under both methods and on both datasets, beating small-cap
+  buy and hold by 11-16 points a year, but with the deepest 10-year drawdowns (about -55%).
+- **Large caps are where the two methods disagree most** (35% vs 20% on the main data). Today's large-cap
+  list contains stocks that *became* large by rising; the point-in-time rank does not know that in advance.
+  Trust the liquidity-rank column for large caps.
+- **Mid caps are the weakest** with the official lists (slightly below their buy and hold on the main data).
+
+### 6.8 Strategy vs the Nifty 500 index, day by day
+
+`python index_compare.py` (dashboard: *vs Nifty 500*) compares the strategy's daily returns, after costs,
+with the Nifty 500 price index (Yahoo `^CRSLDX`, no dividends) on the same trading days. Yahoo's index
+series misses 6 NSE sessions (e.g. 1 Jan, the 2025 Budget Saturday); those strategy days are folded into the
+next index day so total return is preserved exactly (checked to 1e-9) instead of being dropped.
+
+| 12 bps per side | Main (2021-2026) | 10-year (2017-2026) | Point-in-time 2015 list (2016-2026) |
+|---|---|---|---|
+| CAGR, strategy vs Nifty 500 | 33.4% vs 9.1% | 39.7% vs 12.7% | **11.3% vs 13.4%** |
+| Max drawdown, strategy vs index | -29.3% vs -18.8% | -48.7% vs -38.3% | -71.6% vs -38.3% |
+| Days beating the index | 54.9% | 54.7% | 50.8% |
+| Beats the index on index-up / index-down days | 58.6% / 50.3% | 58.0% / 50.4% | 54.7% / 45.9% |
+| Upside / downside capture | 141% / 118% | 133% / 110% | 120% / 124% |
+| Beta / alpha a year / information ratio | 1.32 / +19.5% / 1.20 | 1.12 / +21.7% / 1.31 | 1.12 / -1.7% / 0.00 |
+| Months / years beating the index | 60% / 5 of 6 | 63% / 8 of 10 | 50% / 6 of 11 |
+| Worst stretch behind the index | -23% (Jan-Dec 2025, not recovered) | -25% (Jan-Jul 2020) | -68% (Jan 2018 - Feb 2023, not recovered) |
+
+- The daily edge is small (wins ~55% of days; average win and loss both ~0.85%); it compounds.
+- It comes from rising markets: on up days the strategy beats the index ~58% of the time and captures
+  more of the gain; on down days it is a coin flip and falls more than the index (beta above 1).
+- On the point-in-time universe the edge disappears: it beats the index on only half the days, captures
+  more of the falls than the rises, and spent 2018-2023 falling 68% behind the index.
+- The 10-year data includes dividends but the index does not (~1-1.5 pts/yr in the strategy's favour).
+
+### 6.9 Point-in-time universe: the 2015 index list followed to 2026
+
+Today's Nifty 500 list only contains survivors: of the 500 companies in the index on 2015-03-25, **only
+215 are still in it**. The rest were renamed, merged, demoted or went bankrupt (DHFL, ABG Shipyard, Amtek
+Auto, Jaiprakash Power...). This dataset (Option D) uses the 2015 list, fixed, with full 2015-2026 history.
+
+Same period (2017-03-01 to 2026-11-20), same rules, 12 bps:
+
+| | Today's list (10-year data) | 2015 list (point-in-time) |
+|---|---|---|
+| Momentum strategy | 39.5% CAGR, Sharpe 1.45, max DD -48.7% | **8.9% CAGR, Sharpe 0.46, max DD -71.6%** |
+| + volatility filter (drop top 10%) | 39.5% / 1.61 / -41.8% | 15.5% / 0.76 / -58.3% |
+| + 200-day EMA market filter, monthly | 40.0% / 1.65 / -24.6% | 14.1% / 0.71 / -52.9% |
+| Buy and hold, same universe | 23.7% (max DD -46.9%) | 14.5% (max DD -54.6%) |
+
+Calendar years, point-in-time, base @ 12 bps (strategy / buy and hold, %): 2016 21.2 / 16.1 · 2017 91.0 / 63.2 ·
+2018 -17.1 / -19.3 · 2019 -30.8 / -10.8 · 2020 -15.9 / 23.2 · 2021 42.0 / 52.0 · 2022 -8.6 / 4.6 ·
+2023 79.6 / 43.1 · 2024 24.7 / 24.4 · 2025 -12.7 / -1.2 · 2026 7.7 / 2.7 (2016 from April, 2026 to November).
+
+What it shows:
+- **Survivorship bias was most of the 10-year return** (39.5% -> 8.9%). No single day cost the portfolio more
+  than 2%, so this is not a data glitch: the losses came gradually from distressed companies that were in
+  the 2015 index (Jaiprakash Power, Jaiprakash Infratech, RattanIndia Power, GTL Infra, KSK, Simplex Infra,
+  Hubtown, Amtek's Castex). Their bear-market bounces, on heavy volume, looked like momentum; the strategy
+  bought them and they kept falling. Today's list hides them because none survived.
+- **The filters help most here**: dropping the most volatile stocks or going to cash below the 200-day EMA
+  roughly matches buy and hold (14-15% a year) with smaller drawdowns.
+- **The truth is between the two columns.** A fixed 2015 list never adds new companies (later IPOs and
+  companies that grew into the index), which biases it *down*, just as today's list biases results *up*.
+  An exact test needs the index membership updated every six months (NSE rebalances in March and
+  September); only the 2015, 2018 and 2019 lists survive in the Internet Archive.
+
+Data notes: 422 companies from Yahoo, 78 from NSE bhavcopies (raw prices, adjusted with the reviewed
+fixes). Yahoo has no real prices for J&K Bank, FSL and HCL Infosystems before 2017 (placeholder quotes,
+dropped). Two adjustments are judgment calls, marked ASSUMED in `data/corp_actions_pit2015.csv`: DHFL
+2015-09-09 (price halved on normal volume, treated as a 1:1 bonus) and Aditya Birla Nuvo 2016-01-20.
+
+Reproduce: Option D, then `python index_compare.py --db data/nifty500_pit2015.duckdb --out results/pit2015/index_compare`
+for the index comparison. In the dashboard, pick the **2015 index list** dataset.
+
+### 6.10 Market filter: go to cash below the 200 / 100-day EMA
+
+Sell everything and hold cash (earning `--cash-rate`, default 6% a year, about an FD / liquid-fund rate)
+while the index closes below its EMA; buy the current momentum picks back when it closes above. Exits and
+re-entries pay the normal trading cost; benchmarks stay fully invested. Signal index Nifty 50 by default.
+
+CAGR / max drawdown at 12 bps:
+
+| Rule | Main (2021-2026) | 10-year (2017-2026) | Point-in-time 2015 list | Switches a year |
+|---|---|---|---|---|
+| No filter | 33.2% / -29.3% | 39.5% / -48.7% | 11.3% / -71.6% | 0 |
+| 200 EMA, checked daily | 31.5% / -22.4% | 36.0% / -36.6% | 10.6% / -61.8% | 7-8 |
+| 100 EMA, checked daily | 28.7% / -21.3% | 36.7% / -29.1% | 13.6% / -50.5% | 14-16 |
+| **200 EMA, checked monthly** | **33.6% / -23.6%** | **40.0% / -24.6%** | **15.3% / -52.9%** | ~1.5 |
+| 100 EMA, checked monthly | 33.5% / -18.0% | 36.5% / -37.9% | 12.5% / -65.0% | ~3 |
+
+- **The filter reliably cuts drawdowns** (every version, every dataset) and improves the Sharpe ratio.
+- **Daily checks whipsaw**: 7-16 round trips a year when the index hovers around its EMA, 40-90% more
+  turnover, and 2-4.5 points less CAGR on the survivorship-biased data.
+- **200-day EMA checked at the monthly review is the most consistent**: no loss of return, much smaller
+  drawdowns, and the best result on the point-in-time data (15.3% vs 11.3%). The 100-day EMA is less stable.
+- Caveats: on the 10-year data the improvement leans heavily on one exit (2 Mar 2020, just before the COVID
+  crash); with the Nifty 500 as the signal instead of the Nifty 50, CAGR is 4-5 points lower on the biased
+  data; about 1.5 points a year of the benefit is the cash interest.
+
+Reproduce: `python pipeline.py backtest --market-ema 200 --market-check monthly --cost-bps 12 --out results/mf200m`
+(dashboard: *Experiments -> Market filter (EMA)*, or *Run a backtest*).
+
+### 6.11 Ideas not yet tested
 - Capital gains tax (STCG 20% on realized strategy gains each year, LTCG 12.5% on buy and hold at exit).
-- Trailing stop-loss; market filter (go to cash when the index is below its 200-day average).
+- Trailing stop-loss.
 - Next-day open fills instead of ranking-day close.
+- Index membership updated every six months (true point-in-time universe; needs historical index changes).
+- An "exclude distressed stocks" rule (e.g. minimum price or a debt / profitability screen), suggested by
+  the point-in-time losses in section 6.9.
 
 ## Limitations
-- Option A universe is today's Nifty 500, so stocks that dropped out are missing (survivorship bias flatters results).
+- Option A universe is today's Nifty 500, so stocks that dropped out are missing (survivorship bias flatters
+  results). Section 6.9 measures it: on the 2015 index list the strategy makes ~9% a year instead of ~40%.
 - Short sample (~4.6 years, mostly a bull market). The 10-year test (section 6.6) covers a full cycle but
   uses today's index list, so its survivorship bias is larger.
+- The point-in-time dataset (section 6.9) holds the 2015 list fixed and never adds new companies, which
+  biases it the other way.
 - Fills at the ranking-day close; capital gains tax not modelled; flat cost for every stock and trade size.
 - Delisted stocks: returns after the last trading day count as 0 (optimistic).
 - Benchmarks are equal-weight / buy-and-hold of the same universe, not Nifty Smallcap 250 TRI.
 - Traded value in Option A is close x volume (proxy).
-- Option B fetch URLs were not tested against live NSE; verify the legacy to UDiFF cutover (~8 Jul 2024).
+- Option B was run live for 2015-2026 (section 6.9); NSE occasionally stalls (the fetch retries) and some 2020
+  legacy files use a 2-digit year (handled).
 
 ## License
 

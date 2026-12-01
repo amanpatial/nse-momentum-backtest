@@ -12,8 +12,17 @@ everything else is downloaded or rebuilt, so the folder looks almost empty on Gi
 | `raw/`, `universe.csv` | no | Only for the NSE bhavcopy route (Option B in the main README) |
 | `nifty500_2016_2026.csv` | no (95 MB) | Optional 10-year Yahoo Finance prices: `python nifty500_downloader.py --start 2016-11-22` |
 | `corp_actions_10y.csv` | yes | Reviewed fixes for the 10-year data: 6 reused from `corp_actions.csv` + ABREL, HEG demergers |
+| `segments_nse.csv` | yes | Official large / mid / small cap lists (Nifty 100 / Midcap 150 / Smallcap 250) for the size filter; refresh with `python pipeline.py segments` (today's lists, dated in `as_of`) |
 | `bad_rows_10y.csv` | yes | Reviewed bad rows dropped from the 10-year data (stale frozen quotes, mispriced sessions), with reasons |
 | `nifty500_10y.duckdb`, `detected_actions_10y.csv` | no | Built from the 10-year CSV (command below) |
+| `nifty500_list_2015-03-25.csv` | yes | The Nifty 500 (then CNX 500) as published on 2015-03-25, from the Internet Archive: the point-in-time universe |
+| `nifty500_list_2015_symbolmap.csv` | yes | 2015 symbol -> current ticker (58 renamed), from NSE's symbol-change file |
+| `corp_actions_pit2015.csv` | yes | Reviewed fixes for the point-in-time data: 29 splits / bonuses / demergers, each with a note (two marked ASSUMED) |
+| `bad_rows_pit2015.csv` | yes | Stale quotes dropped from the point-in-time data, with reasons |
+| `nifty500_2015list_2015_2026.csv` | no (~95 MB) | Yahoo prices for the 422 companies of the 2015 list it still has |
+| `raw/` | no (~270 MB) | NSE daily bhavcopy zips, 2015-2026 (2,881 days), for the 78 delisted / merged companies |
+| `nifty500_pit2015_prices.csv`, `nifty500_pit2015.duckdb` | no | Combined point-in-time prices (all 500 companies) and its database |
+| `nifty500_index.csv`, `nifty50_index.csv` | no | Nifty 500 / Nifty 50 index closes from Yahoo, cached for the index comparison and the market filter |
 
 ## Get the data and rebuild
 
@@ -33,5 +42,12 @@ DATASET=10y ./run_all.sh     # builds data/nifty500_10y.duckdb with the reviewed
 ```
 Then pick **10 years** in the dashboard's sidebar *Dataset* selector.
 It uses today's Nifty 500 list, so survivorship bias is larger than in the default 4.6-year data.
+
+Optional point-in-time database (the 2015 index list followed to 2026; README section 6.9):
+```bash
+python pit_universe.py            # ~45 s Yahoo + ~30 min NSE files the first time
+DATASET=pit2015 ./run_all.sh      # -> data/nifty500_pit2015.duckdb, results/pit2015/
+```
+Then pick **2015 index list** in the dashboard's sidebar *Dataset* selector.
 
 Default locations are set in `paths.py`; change them there if you keep the data elsewhere.

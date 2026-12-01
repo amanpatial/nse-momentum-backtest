@@ -94,6 +94,88 @@ def test_weekly_volatility_matches_hand_calculation():
     assert abs(v["A"].iloc[d] / daily["A"].iloc[d] - 1) < 0.6    # same order of magnitude
 
 
+def _segment_inputs(n=300):
+    """n stocks priced on one date; S000 has the highest traded value, then descending."""
+    import pandas as pd
+    d = pd.Timestamp("2024-01-31")
+    syms = [f"S{i:03d}" for i in range(n)]
+    one = lambda vals: pd.DataFrame([vals], index=[d], columns=syms)
+    return d, syms, one([1.0] * n), one([float(n - i) for i in range(n)]), one([100.0] * n)
+
+
+def test_liquidity_segments_use_nse_rank_bands():
+    """Liquidity method: large = top 100 by traded value, mid = 101-250, small = 251+; 'all' = no filter."""
+    from backtest import Cfg, in_segment, ranked_eligible
+    d, syms, sig, adtv, px = _segment_inputs()
+    assert in_segment(d, adtv, px, Cfg()) is None
+    got = {seg: set(ranked_eligible(d, sig, adtv, px, None, Cfg(segment=seg, segment_method="liquidity")).index)
+           for seg in ("large", "mid", "small")}
+    assert got["large"] == set(syms[:100])
+    assert got["mid"] == set(syms[100:250])
+    assert got["small"] == set(syms[250:])
+
+
+def test_official_segments_read_the_nse_lists():
+    """Official method: only stocks listed under that segment in SEGMENTS_CSV are eligible."""
+    import tempfile
+    import pandas as pd
+    import backtest as bt
+    d, syms, sig, adtv, px = _segment_inputs(10)
+    with tempfile.TemporaryDirectory() as tmp:
+        f = pathlib.Path(tmp) / "segments.csv"
+        pd.DataFrame({"symbol": ["S001", "S005", "S007"], "segment": ["large", "mid", "large"]}).to_csv(f, index=False)
+        old, bt.SEGMENTS_CSV = bt.SEGMENTS_CSV, f
+        try:
+            large = bt.ranked_eligible(d, sig, adtv, px, None, bt.Cfg(segment="large", segment_method="official"))
+            mid = bt.ranked_eligible(d, sig, adtv, px, None, bt.Cfg(segment="mid", segment_method="official"))
+        finally:
+            bt.SEGMENTS_CSV = old
+    assert set(large.index) == {"S001", "S007"} and set(mid.index) == {"S005"}
+
+
+def _market_inputs():
+    """60 synthetic stocks over 300 days and an index that rises, then falls hard from day 200."""
+    import numpy as np
+    import pandas as pd
+    rng = np.random.default_rng(3)
+    days = pd.bdate_range("2023-01-02", periods=300)
+    syms = [f"M{i:02d}" for i in range(60)]
+    px = pd.DataFrame(100 * np.exp(rng.normal(0.0005, 0.02, (300, 60)).cumsum(0)), index=days, columns=syms)
+    to = pd.DataFrame(1e8, index=days, columns=syms)                      # all liquid
+    path = np.r_[np.linspace(100, 130, 200), np.linspace(130, 90, 100)]
+    return px, to, pd.Series(path, index=days)
+
+
+def test_market_filter_signal_flips_when_index_crosses_its_ema():
+    """market_on: True while the index is at/above its EMA, False after it falls below."""
+    from backtest import Cfg, market_on
+    _, _, close = _market_inputs()
+    on = market_on(close.index, close, Cfg(market_ema=20))
+    assert on.iloc[150] and not on.iloc[-1]
+    first_off = on.idxmin()
+    assert close.index.get_loc(first_off) > 195                          # turns off soon after the peak
+
+
+def test_market_filter_holds_cash_at_deposit_rate_and_charges_the_exit():
+    """While the filter is off: no stocks, return = daily cash rate; the exit day pays the full sell cost."""
+    import numpy as np
+    from backtest import Cfg, run
+    px, to, close = _market_inputs()
+    base, _ = run(px, to, Cfg(start="2023-01-01", cost_bps=20))
+    out, pos = run(px, to, Cfg(start="2023-01-01", cost_bps=20, market_ema=20, cash_rate=0.06), index_close=close)
+    daily_cash = 1.06 ** (1 / 252) - 1
+    off = out.index[out["invested"] == 0]
+    assert len(off) > 50 and (pos.loc[off].sum(axis=1) == 0).all()
+    exit_day = off[0]
+    assert abs(out.loc[exit_day, "turnover"] - 1.0) < 1e-9                # sold the whole portfolio
+    rest = off[1:]
+    rest = rest[out.loc[rest, "turnover"] == 0]
+    assert np.allclose(out.loc[rest, "net"], daily_cash)                  # pure cash return
+    assert (out["bench"] == base["bench"]).all()                         # benchmarks unaffected
+    same, _ = run(px, to, Cfg(start="2023-01-01", cost_bps=20, market_ema=0), index_close=close)
+    assert same.equals(base)                                              # filter off = unchanged
+
+
 if __name__ == "__main__":
     for k, v in list(globals().items()):
         if k.startswith("test_"):

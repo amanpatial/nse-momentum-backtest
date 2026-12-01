@@ -10,6 +10,9 @@ data/*
 !data/corp_actions.csv
 !data/corp_actions_10y.csv
 !data/bad_rows_10y.csv
+!data/segments_nse.csv
+!data/corp_actions_pit2015.csv
+!data/bad_rows_pit2015.csv
 !data/README.md
 *.duckdb
 *.duckdb.wal
@@ -28,3 +31,7 @@ results/
 .DS_Store
 .idea/
 .vscode/
+
+# Point-in-time universe inputs (small, reviewed): keep in git despite the nifty500_*.csv rule above
+!data/nifty500_list_2015-03-25.csv
+!data/nifty500_list_2015_symbolmap.csv

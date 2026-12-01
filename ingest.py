@@ -9,6 +9,7 @@ Schema of table `ohlc`:
 from __future__ import annotations
 import datetime as dt
 import hashlib
+import io
 import pathlib
 import time
 import urllib.request
@@ -62,7 +63,14 @@ def fetch(start: dt.date, end: dt.date, out_dir: str, sleep: float = 0.7):
         key = d.isoformat()
         dest = out / f"{d:%Y%m%d}.zip"
         if d.weekday() < 5 and not dest.exists() and key not in missing:
-            r = s.get(url_for(d), timeout=30)
+            for attempt in range(3):                 # NSE occasionally stalls: retry with backoff
+                try:
+                    r = s.get(url_for(d), timeout=30)
+                    break
+                except requests.exceptions.RequestException as e:
+                    if attempt == 2:
+                        raise RuntimeError(f"NSE request for {key} failed 3 times ({e}); rerun to resume") from e
+                    time.sleep(5 * (attempt + 1))
             if r.status_code == 200 and r.content[:2] == b"PK":
                 dest.write_bytes(r.content)
             elif r.status_code == 404:  # holiday / no file
@@ -81,7 +89,11 @@ def parse_file(p: pathlib.Path) -> pd.DataFrame:
     df.columns = [c.strip() for c in df.columns]
     if "SYMBOL" in df.columns:
         df = df.rename(columns=LEGACY)
-        df["date"] = pd.to_datetime(df["date"].str.strip(), format="%d-%b-%Y")
+        raw = df["date"].str.strip()
+        try:
+            df["date"] = pd.to_datetime(raw, format="%d-%b-%Y")
+        except ValueError:                                 # some 2020 files use a 2-digit year: 13-Jul-20
+            df["date"] = pd.to_datetime(raw, format="%d-%b-%y")
     elif "TckrSymb" in df.columns:
         df = df.rename(columns=UDIFF)
         df["date"] = pd.to_datetime(df["date"])
@@ -228,6 +240,57 @@ def download_prices_csv(dest=paths.PRICES_CSV, url: str = PRICES_URL, sha256: st
 
 # Columns: Date, Ticker, Open, High, Low, Close, Volume[, Notes]. No turnover, no adjustment info.
 SPLIT_RATIOS = [1/2, 1/3, 1/4, 1/5, 1/10, 2/3, 3/4]  # price ratio on ex-date: splits, 1:1/2:1/1:2 bonuses
+
+
+# Market indices from Yahoo Finance (price indices, no dividends), cached as data/<name>_index.csv
+INDEX_TICKERS = {"nifty50": "^NSEI", "nifty500": "^CRSLDX"}
+
+
+def index_csv(name: str) -> pathlib.Path:
+    """Local cache file for one index, e.g. data/nifty500_index.csv."""
+    return paths.DATA_DIR / f"{name}_index.csv"
+
+
+def load_index(name: str = "nifty500", refresh: bool = False) -> pd.Series:
+    """Daily closes of an index ("nifty50" or "nifty500") from the local cache; download if missing or refresh.
+    Needs yfinance for the download (pip install yfinance)."""
+    if name not in INDEX_TICKERS:
+        raise ValueError(f"index must be one of {list(INDEX_TICKERS)}, got {name!r}")
+    f = index_csv(name)
+    if refresh or not f.exists():
+        import yfinance as yf
+        d = yf.download(INDEX_TICKERS[name], start="2015-01-01", auto_adjust=False, progress=False)
+        close = d["Close"].squeeze().dropna()
+        close.index = pd.to_datetime(close.index).tz_localize(None).normalize()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        close.rename(name).to_csv(f, index_label="date")
+        print(f"downloaded {INDEX_TICKERS[name]}: {len(close)} days -> {f}")
+    return pd.read_csv(f, index_col="date", parse_dates=True)[name].sort_index()
+
+
+# Official NSE size segments: Large = Nifty 100, Mid = Nifty Midcap 150, Small = Nifty Smallcap 250.
+SEGMENT_LISTS = {"large": "ind_nifty100list.csv", "mid": "ind_niftymidcap150list.csv",
+                 "small": "ind_niftysmallcap250list.csv"}
+SEGMENT_URL = "https://nsearchives.nseindia.com/content/indices/"
+
+
+def download_segments(dest=paths.SEGMENTS_CSV) -> pd.DataFrame:
+    """Download today's Nifty 100 / Midcap 150 / Smallcap 250 lists into one CSV: symbol,segment,as_of.
+    These are current lists: applying them to past dates has look-ahead bias (see README)."""
+    import requests
+    rows = []
+    for seg, name in SEGMENT_LISTS.items():
+        r = requests.get(SEGMENT_URL + name, headers=HDRS, timeout=30)
+        r.raise_for_status()
+        syms = pd.read_csv(io.StringIO(r.text))["Symbol"].astype(str).str.strip()
+        rows += [(s, seg) for s in syms]
+        print(f"{seg:5s}: {len(syms)} stocks ({name})")
+    df = pd.DataFrame(rows, columns=["symbol", "segment"]).drop_duplicates("symbol")
+    df["as_of"] = dt.date.today().isoformat()
+    pathlib.Path(dest).parent.mkdir(parents=True, exist_ok=True)
+    df.sort_values(["segment", "symbol"]).to_csv(dest, index=False)
+    print(f"saved {dest} ({len(df)} stocks)")
+    return df
 
 
 def read_csv_dataset(path: str) -> pd.DataFrame:

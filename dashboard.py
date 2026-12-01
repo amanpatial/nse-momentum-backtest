@@ -15,6 +15,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import backtest as bt
+import index_compare as ic
+import ingest
 import paths
 
 # Datasets the dashboard can show; the sidebar picks one and sets RES / DB / DATASET below.
@@ -24,6 +26,10 @@ DATASETS = {
         res=paths.RESULTS_10Y_DIR, db=paths.DB_10Y, cmd="DATASET=10y ./run_all.sh",
         note="Uses today's Nifty 500 list over 10 years, so survivorship bias is larger: on the stocks both "
              "datasets share, returns are about 8 points a year lower (README, section 6.6)."),
+    "2015 index list · 2015–2026 (point-in-time)": dict(
+        res=paths.RESULTS_PIT2015_DIR, db=paths.DB_PIT2015, cmd="DATASET=pit2015 ./run_all.sh",
+        note="The 500 companies in the Nifty 500 on 25 Mar 2015, followed to 2026 including later delistings, "
+             "mergers and bankruptcies: no survivorship bias from today's list (README, section 6.9)."),
 }
 RES, DB, DATASET = paths.RESULTS_DIR, paths.DB, DATASETS["Main · 2021–2026 (IITKGP)"]   # set by the sidebar
 
@@ -423,13 +429,87 @@ def exp_variants():
     st.dataframe(summ, width="stretch", hide_index=True)
 
 
+MARKET_CASES = {"No filter": {}, "200 EMA, daily": dict(market_ema=200), "100 EMA, daily": dict(market_ema=100),
+                 "200 EMA, monthly": dict(market_ema=200, market_check="monthly"),
+                 "100 EMA, monthly": dict(market_ema=100, market_check="monthly")}
+
+
+def exp_market_filter():
+    """Live: hold cash while the index is below its 200/100-day EMA, checked daily or monthly."""
+    if not DB.exists():
+        st.warning(f"{DB.relative_to(paths.ROOT)} not found. Run `{DATASET['cmd']}` first.")
+        return
+    st.caption("Sell everything and hold cash (earning the deposit rate) while the index closes below its EMA; "
+               "buy the current momentum picks back when it closes above. Exits and re-entries pay the trading "
+               "cost. Benchmarks stay fully invested.")
+    c1, c2, c3 = st.columns(3)
+    idx = c1.radio("Signal index", ["Nifty 50", "Nifty 500"], horizontal=True, key="mf_idx")
+    cost = c2.select_slider("Cost per side (bps)", [0, 12, 20, 40], 12, key="mf_cost")
+    cash = c3.slider("Cash return (% a year)", 0.0, 8.0, 6.0, 0.5, key="mf_cash")
+    name = idx.lower().replace(" ", "")
+    if not ingest.index_csv(name).exists():
+        st.warning(f"{idx} index data not downloaded. Run `python -c \"import ingest; ingest.load_index('{name}')\"` "
+                   "(needs yfinance).")
+        return
+    res = {}
+    for label, kw in MARKET_CASES.items():
+        cfg = dict(cost_bps=float(cost), **kw)
+        if kw:
+            cfg.update(market_index=name, cash_rate=cash / 100)
+        res[label] = run_cached(str(DB), tuple(sorted(cfg.items())))[0]
+    colors = {"No filter": MUTED, "200 EMA, daily": SLOTS[0], "100 EMA, daily": SLOTS[1],
+              "200 EMA, monthly": SLOTS[2], "100 EMA, monthly": SLOTS[3]}
+    rows = []
+    for label, out in res.items():
+        stt, yrs = bt.stats(out["net"]), len(out) / 252
+        inv = out["invested"] if "invested" in out else pd.Series(1.0, index=out.index)
+        rows.append({"Rule": label, "CAGR %": stt["CAGR"] * 100, "Sharpe": stt["Sharpe(rf=0)"], "Max DD %": stt["MaxDD"] * 100,
+                     "Rs 1 cr becomes (cr)": (1 + out["net"]).prod(), "Time invested %": inv.mean() * 100,
+                     "Switches a year": (inv > 0).astype(int).diff().abs().sum() / yrs,
+                     "Annual turnover (x)": out["turnover"].mean() * 252})
+    tbl = pd.DataFrame(rows).set_index("Rule").round(2)
+    st.dataframe(tbl, width="stretch")
+    st.caption("Daily checks react faster but whipsaw (many switches, extra costs); monthly checks switch rarely. "
+               "On the 10-year data the monthly rules' smaller drawdown leans heavily on one exit, 2 Mar 2020, just "
+               "before the COVID crash; treat the result as one historical path, not a guarantee.")
+    show(growth_chart(equity(pd.DataFrame({k: v["net"] for k, v in res.items()})), colors, {"No filter": "dash"}))
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Drawdown**")
+        show(drawdown_chart(drawdown(equity(pd.DataFrame({k: v["net"] for k, v in res.items()}))), colors, height=320))
+    with c2:
+        pick = st.selectbox("Show when the strategy was in cash for", list(MARKET_CASES)[1:], index=2, key="mf_pick")
+        inv = res[pick]["invested"]
+        fig = go.Figure(go.Scatter(x=inv.index, y=inv * 100, mode="lines", line=dict(color=colors[pick], width=1),
+                                   fill="tozeroy", name="Invested", hovertemplate="%{y:.0f}% in stocks"))
+        show(style(fig, 260, "% in stocks (0 = cash)").update_yaxes(range=[0, 105]))
+
+
 def page_experiments():
     """Tabs for each experiment saved by run_all.sh."""
     st.title("Experiments")
-    tabs = st.tabs(["Costs", "Volatility filter", "Stop-loss", "Lookback & review frequency"])
-    for tab, fn in zip(tabs, (exp_costs, exp_volfilter, exp_stoploss, exp_variants)):
+    tabs = st.tabs(["Costs", "Volatility filter", "Stop-loss", "Lookback & review frequency", "Market filter (EMA)"])
+    for tab, fn in zip(tabs, (exp_costs, exp_volfilter, exp_stoploss, exp_variants, exp_market_filter)):
         with tab:
             fn()
+
+
+SEGMENT_LABELS = {"all": "All stocks", "large": "Large cap", "mid": "Mid cap", "small": "Small cap"}
+SEGMENT_COLORS = {"All stocks": MUTED, "Large cap": SLOTS[0], "Mid cap": SLOTS[1], "Small cap": SLOTS[2]}
+METHODS = {"Official NSE lists": "official", "Point-in-time liquidity rank": "liquidity"}
+METHOD_HELP = ("Official: today's Nifty 100 (large), Midcap 150 (mid), Smallcap 250 (small), applied to the "
+               "whole history, so it has look-ahead bias (stocks that grew into large caps count as large from "
+               "the start). Liquidity rank: at each monthly review, rank stocks by 20-day average traded value; "
+               "top 100 = large, next 150 = mid, rest = small. Uses only data known at the time (no look-ahead), "
+               "but traded value is a proxy for market cap.")
+
+
+def segments_ready(method: str) -> bool:
+    """For the official method, check the NSE lists exist; show how to get them if not."""
+    if method == "official" and not paths.SEGMENTS_CSV.exists():
+        st.warning("Official segment lists not found. Run `python pipeline.py segments` in the repo root, then reload.")
+        return False
+    return True
 
 
 @st.cache_resource(show_spinner="Loading prices from the database ...")
@@ -468,6 +548,18 @@ def page_run():
         drop = c3.slider("Drop most volatile (%)", 0, 50, 0, 5, help="0 = volatility filter off")
         vwin = c3.select_slider("Volatility window (days)", [21, 42, 63, 126, 252], d.vol_window)
         vfreq = c3.radio("Volatility from", ["daily", "weekly"], horizontal=True)
+        c4, c5 = st.columns([1, 2])
+        seg_label = c4.selectbox("Market-cap segment", list(SEGMENT_LABELS.values()),
+                                 help="Trade only stocks in this segment; buy & hold uses the same segment.")
+        method_label = c5.radio("Classify size by", list(METHODS), horizontal=True, help=METHOD_HELP)
+        c6, c7, c8, c9 = st.columns(4)
+        mkt = c6.selectbox("Market filter (go to cash)", ["Off", "Index below 200-day EMA", "Index below 100-day EMA"],
+                           help="Sell everything and hold cash while the index closes below its EMA; buy back "
+                                "when it closes above again.")
+        mkt_index = c7.radio("Index", ["Nifty 50", "Nifty 500"], horizontal=True)
+        mkt_check = c8.radio("Check", ["daily", "monthly"], horizontal=True,
+                             help="daily: act the day after any close across the EMA. monthly: only at month-end reviews.")
+        cash_rate = c9.slider("Cash return (% a year)", 0.0, 8.0, 6.0, 0.5, help="FD / liquid fund rate while in cash")
         go_ = st.form_submit_button("Run backtest", type="primary")
     if buffer < top_n:
         st.error("'Sell when rank falls below' must be at least the number of stocks held.")
@@ -475,18 +567,28 @@ def page_run():
     if not go_ and "ran" not in st.session_state:
         st.info("Pick settings and press **Run backtest**.")
         return
+    segment = {v: k for k, v in SEGMENT_LABELS.items()}[seg_label]
+    method = METHODS[method_label]
+    if segment != "all" and not segments_ready(method):
+        return
     st.session_state["ran"] = True
 
     cfg = dict(lookback=lookback, top_n=top_n, buffer=buffer, cost_bps=float(cost), min_adtv_cr=float(adtv),
-               start=str(start), max_vol_pctile=1 - drop / 100, vol_window=vwin, vol_freq=vfreq)
+               start=str(start), max_vol_pctile=1 - drop / 100, vol_window=vwin, vol_freq=vfreq,
+               segment=segment, segment_method=method)
+    if mkt != "Off":
+        cfg.update(market_ema=200 if "200" in mkt else 100, market_index=mkt_index.lower().replace(" ", ""),
+                   market_check=mkt_check, cash_rate=cash_rate / 100)
     out, rep = run_cached(str(DB), tuple(sorted(cfg.items())))
     base_out, base_rep = run_cached(str(DB), tuple(sorted({"cost_bps": float(cost), "start": str(start)}.items())))
 
     st.subheader("Your settings")
     stat_tiles(rep["strategy_net"], base_rep["strategy_net"], rep["rs_1cr_becomes_cr"]["strategy_net"],
                base_rep["rs_1cr_becomes_cr"]["strategy_net"], rep["avg_annual_turnover_x"], "default rules")
-    st.caption(f"Deltas compare with the default rules at {cost} bps. Period {rep['period']['start']} to "
-               f"{rep['period']['end']}.")
+    st.caption(f"Deltas compare with the default rules (all stocks) at {cost} bps. Period {rep['period']['start']} "
+               f"to {rep['period']['end']}."
+               + ("" if segment == "all" else f" Segment: {seg_label} ({method_label}); buy & hold and the "
+                  "equal-weight benchmark use the same segment."))
     r = pd.DataFrame({"Your settings": out["net"], "Default rules": base_out["net"],
                       "Buy & hold": out["buy_hold"], "Equal-weight benchmark": out["bench"]})
     colors = {"Your settings": SLOTS[0], "Default rules": SLOTS[2], "Buy & hold": SLOTS[1],
@@ -504,14 +606,226 @@ def page_run():
         st.json(rep["config"])
 
 
+def page_segments():
+    """Run the strategy separately on large, mid and small caps, each against buy & hold of its segment."""
+    st.title("Market-cap segments")
+    if not DB.exists():
+        st.warning(f"{DB.relative_to(paths.ROOT)} not found. Run `{DATASET['cmd']}` first.")
+        return
+    st.caption("Same rules, traded only within one size segment at a time (top 20 of that segment, sell below "
+               "rank 30). Each segment is compared with buy & hold of the same segment.")
+    c1, c2, c3 = st.columns([3, 2, 2])
+    method_label = c1.radio("Classify size by", list(METHODS), horizontal=True, help=METHOD_HELP)
+    cost = c2.select_slider("Cost per side (bps)", [0, 12, 20, 40], 12, help="12 ≈ Zerodha charges, 40 = default")
+    vf = c3.toggle("Volatility filter (drop top 10%)", value=False)
+    method = METHODS[method_label]
+    if not segments_ready(method):
+        return
+    if method == "official":
+        st.info("Official lists are today's: applying them to past years flatters results (look-ahead bias). "
+                "Switch to **Point-in-time liquidity rank** for a bias-free comparison.", icon="ℹ️")
+
+    res = {}
+    for seg, label in SEGMENT_LABELS.items():
+        cfg = dict(cost_bps=float(cost), max_vol_pctile=0.9 if vf else 1.0, segment=seg, segment_method=method)
+        res[label] = run_cached(str(DB), tuple(sorted(cfg.items())))
+
+    tiles = st.columns(4)
+    for col, (label, (out, rep)) in zip(tiles, res.items()):
+        s, b = rep["strategy_net"], rep["buy_and_hold"]
+        col.metric(label, f"{s['CAGR']:.1%} CAGR", f"{(s['CAGR'] - b['CAGR']) * 100:+.1f} pts vs its buy & hold")
+    p = next(iter(res.values()))[1]["period"]
+    st.caption(f"{p['start']} to {p['end']} ({p['years']} years) · {cost} bps per side · buy & hold has no costs")
+
+    st.subheader("Growth of Rs 1 crore")
+    log = st.toggle("Log scale", value=False, key="seg_log")
+    eq = equity(pd.DataFrame({label: out["net"] for label, (out, _) in res.items()}))
+    show(growth_chart(eq, SEGMENT_COLORS, {"All stocks": "dash"}, log=log))
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("Strategy (coloured) vs buy & hold (grey)")
+        fig = go.Figure()
+        labels = list(res)
+        fig.add_trace(go.Bar(x=labels, y=[res[k][1]["strategy_net"]["CAGR"] * 100 for k in labels], name="Momentum strategy", showlegend=False,
+                             marker_color=[SEGMENT_COLORS[k] for k in labels], hovertemplate="%{x}: %{y:.1f}%<extra>strategy</extra>"))
+        fig.add_trace(go.Bar(x=labels, y=[res[k][1]["buy_and_hold"]["CAGR"] * 100 for k in labels], name="Buy & hold (same segment)",
+                             marker_color=GRID if not DARK else AXIS, marker_line=dict(color=MUTED, width=1),
+                             hovertemplate="%{x}: %{y:.1f}%<extra>buy & hold</extra>"))
+        show(style(fig, 340, "CAGR %", hover="closest").update_layout(barmode="group", bargap=0.35, bargroupgap=0.08))
+    with c2:
+        st.subheader("Drawdown")
+        show(drawdown_chart(drawdown(eq), SEGMENT_COLORS, height=340))
+
+    st.subheader("Summary")
+    rows = []
+    for label, (out, rep) in res.items():
+        s, b = rep["strategy_net"], rep["buy_and_hold"]
+        rows.append({"Segment": label, "CAGR %": s["CAGR"] * 100, "Sharpe": s["Sharpe(rf=0)"], "Max DD %": s["MaxDD"] * 100,
+                     "Rs 1 cr becomes (cr)": rep["rs_1cr_becomes_cr"]["strategy_net"],
+                     "Buy & hold CAGR %": b["CAGR"] * 100, "Buy & hold Max DD %": b["MaxDD"] * 100,
+                     "Annual turnover (x)": rep["avg_annual_turnover_x"]})
+    st.dataframe(pd.DataFrame(rows).set_index("Segment").round(2), width="stretch")
+    st.subheader("Calendar-year returns, strategy net (%)")
+    yearly = pd.DataFrame({label: (1 + out["net"].fillna(0)).groupby(out.index.year).prod() - 1
+                           for label, (out, _) in res.items()})
+    yearly.index.name = "Year"
+    st.dataframe((yearly * 100).round(1), width="stretch")
+    st.caption("First and last years are partial.")
+
+
+@st.cache_data
+def index_close(mtime: float) -> pd.Series:
+    """Nifty 500 daily closes from the local cache (mtime is only a cache key)."""
+    return ic.load_index()
+
+
+def page_index():
+    """Daily out/under-performance of the strategy vs the Nifty 500 index (same maths as index_compare.py)."""
+    st.title("Strategy vs Nifty 500")
+    if not DB.exists():
+        st.warning(f"{DB.relative_to(paths.ROOT)} not found. Run `{DATASET['cmd']}` first.")
+        return
+    if not ic.INDEX_CSV.exists():
+        st.warning("Nifty 500 index data not downloaded yet (needs `pip install yfinance`).")
+        if st.button("Download Nifty 500 index from Yahoo Finance"):
+            try:
+                ic.load_index(refresh=True)
+                st.rerun()
+            except Exception as e:                       # e.g. yfinance missing or no network
+                st.error(f"Download failed: {e}. Run `python index_compare.py --refresh-index` in the repo root.")
+        return
+    st.caption("Daily close-to-close returns of the strategy (after costs) vs the Nifty 500 price index "
+               "(^CRSLDX, no dividends), on the same trading days.")
+    c1, c2, c3, c4 = st.columns([2, 2, 2, 3])
+    cost = c1.select_slider("Cost per side (bps)", [0, 12, 20, 40], 12, help="12 ≈ Zerodha charges, 40 = default")
+    vf = c2.toggle("Volatility filter (drop top 10%)", value=False)
+    seg_label = c3.selectbox("Market-cap segment", list(SEGMENT_LABELS.values()))
+    method_label = c4.radio("Classify size by", list(METHODS), horizontal=True, help=METHOD_HELP)
+    segment = {v: k for k, v in SEGMENT_LABELS.items()}[seg_label]
+    method = METHODS[method_label]
+    if segment != "all" and not segments_ready(method):
+        return
+    if DATASET["note"]:
+        st.info("10-year data includes dividends but the index does not, so the strategy gets about "
+                "1-1.5 pts/yr of extra credit here (plus the survivorship bias noted in the sidebar).", icon="ℹ️")
+
+    cfg = dict(cost_bps=float(cost), max_vol_pctile=0.9 if vf else 1.0, segment=segment, segment_method=method)
+    out, _ = run_cached(str(DB), tuple(sorted(cfg.items())))
+    df = ic.align(out["net"], index_close(ic.INDEX_CSV.stat().st_mtime))
+    res, yearly = ic.compare(df["strategy"], df["nifty500"])
+    s, i = df["strategy"], df["nifty500"]
+    names = {"strategy": "Momentum strategy", "nifty500": "Nifty 500"}
+    colors = {"Momentum strategy": SLOTS[0], "Nifty 500": SLOTS[2]}
+
+    rk, lh = res["risk_vs_index"], res["longer_horizons"]
+    t = st.columns(5)
+    t[0].metric(f"CAGR (Nifty 500: {res['cagr_%']['nifty500']:.1f}%)", f"{res['cagr_%']['strategy']:.1f}%",
+                f"{res['cagr_%']['gap_pts']:+.1f} pts vs index")
+    t[1].metric("Days beating the index", f"{res['daily']['outperform_days_%']:.1f}%",
+                help="Share of trading days the strategy's return beat the index's.")
+    t[2].metric("Beta", f"{rk['beta']:.2f}", help="Above 1: moves more than the index, both up and down.")
+    t[3].metric("Alpha a year", f"{rk['alpha_annual_%']:+.1f}%", help="Return not explained by the index's moves.")
+    t[4].metric("Information ratio", f"{rk['information_ratio']:.2f}",
+                help="Excess return per unit of tracking error; above 0.5 is good, above 1 is strong.")
+    pr = res["period"]
+    st.caption(f"{pr['start']} to {pr['end']} · {pr['days']} trading days · {cost} bps per side · "
+               f"beats the index in {lh['months_beating_index_%']:.0f}% of months and {lh['years_beating_index']} years · "
+               f"correlation {rk['correlation']:.2f} · tracking error {rk['tracking_error_%']:.1f}%")
+
+    st.subheader("Growth of Rs 1 crore")
+    log = st.toggle("Log scale", value=False, key="idx_log")
+    eq = equity(df.rename(columns=names))
+    show(growth_chart(eq, colors, log=log))
+
+    rd = res["relative_drawdown"]
+    st.subheader("Relative performance: strategy ÷ Nifty 500")
+    rel = eq["Momentum strategy"] / eq["Nifty 500"]
+    fig = go.Figure(go.Scatter(x=rel.index, y=rel, mode="lines", line=dict(color=SLOTS[0], width=2),
+                               name="Strategy ÷ index", hovertemplate="%{y:.2f}x"))
+    fig.add_hline(y=1, line=dict(color=AXIS, width=1))
+    end = rd["recovered"] if rd["recovered"] != "not yet" else str(rel.index[-1].date())
+    fig.add_vrect(x0=rd["peak"], x1=end, fillcolor=LOSS, opacity=0.08, line_width=0)
+    show(style(fig, 320, "Rising = beating the index"))
+    st.caption(f"Shaded: worst stretch of falling behind, {rd['worst_relative_drawdown_%']}% relative "
+               f"({rd['peak']} to {rd['trough']}; recovered: {rd['recovered']}; {rd['months_behind']} months).")
+
+    st.subheader("Rolling 1-year return gap (strategy minus index)")
+    roll = lambda r: np.expm1(np.log1p(r).rolling(252).sum())
+    gap = ((roll(s) - roll(i)) * 100).dropna()
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=gap.index, y=gap.clip(lower=0), mode="lines", line=dict(width=0), fill="tozeroy",
+                             fillcolor="rgba(42,120,214,0.25)" if not DARK else "rgba(57,135,229,0.3)",
+                             name="Ahead", hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=gap.index, y=gap.clip(upper=0), mode="lines", line=dict(width=0), fill="tozeroy",
+                             fillcolor="rgba(227,73,72,0.25)", name="Behind", hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=gap.index, y=gap, mode="lines", line=dict(color=INK2, width=1.5),
+                             name="1-year gap", hovertemplate="%{y:+.1f} pts"))
+    show(style(fig, 300, "Points", yfmt=None))
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("Index up days vs down days")
+        up, dn = res["when_index_rises"], res["when_index_falls"]
+        cats = [f"Index up ({up['days']} days)", f"Index down ({dn['days']} days)"]
+        fig = go.Figure()
+        fig.add_trace(go.Bar(x=cats, y=[up["strategy_avg_%"], dn["strategy_avg_%"]], name="Momentum strategy",
+                             marker_color=SLOTS[0], hovertemplate="%{y:+.2f}% a day<extra>strategy</extra>"))
+        fig.add_trace(go.Bar(x=cats, y=[up["index_avg_%"], dn["index_avg_%"]], name="Nifty 500",
+                             marker_color=SLOTS[2], hovertemplate="%{y:+.2f}% a day<extra>Nifty 500</extra>"))
+        show(style(fig, 330, "Average daily return %", hover="closest").update_layout(barmode="group", bargap=0.4))
+        st.caption(f"Beats the index on {up['strategy_beats_index_%']}% of up days and "
+                   f"{dn['strategy_beats_index_%']}% of down days. Upside capture {up['upside_capture_%']}%, "
+                   f"downside capture {dn['downside_capture_%']}%.")
+    with c2:
+        st.subheader("Daily gap vs the index")
+        g = (s - i) * 100
+        fig = go.Figure()
+        bins = dict(start=float(np.floor(g.min())), size=0.25)
+        for name, d, col in (("Behind", g[g < 0], LOSS), ("Ahead", g[g >= 0], GAIN)):
+            fig.add_trace(go.Histogram(x=d, name=f"{name} · {len(d)} days", marker_color=col, xbins=bins,
+                                       hovertemplate="%{x}%: %{y} days<extra></extra>"))
+        fig.update_layout(barmode="overlay", bargap=0.05)
+        show(style(fig, 330, "Days", hover="closest").update_xaxes(title_text="Strategy minus index, % a day",
+                                                                   ticksuffix="%", range=[-4, 4]))
+        st.caption(f"Average gap when ahead +{res['daily']['avg_gap_when_ahead_%']}%, when behind "
+                   f"{res['daily']['avg_gap_when_behind_%']}%. Longest streak ahead "
+                   f"{res['daily']['longest_ahead_streak_days'][0]} days, behind "
+                   f"{res['daily']['longest_behind_streak_days'][0]} days.")
+
+    st.subheader("Monthly out/under-performance vs Nifty 500")
+    fig, tbl = monthly_heatmap((1 + s) / (1 + i) - 1)
+    show(fig)
+    data_view(tbl, "Show monthly table (%)")
+    st.caption("Each cell: strategy growth ÷ index growth over the month, minus 1. Blue = ahead, red = behind.")
+
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        st.subheader("Year by year (%)")
+        yt = yearly.rename(columns={"strategy_%": "Strategy", "nifty500_%": "Nifty 500", "gap_pts": "Gap (pts)",
+                                    "days_ahead_%": "Days ahead %"})
+        yt.index.name = "Year"
+        st.dataframe(yt, width="stretch")
+        st.caption("First and last years are partial.")
+    with c2:
+        st.subheader("Biggest single days vs index")
+        days = [("Best", d, v) for d, v in res["daily"]["best_days_vs_index"].items()] + \
+               [("Worst", d, v) for d, v in res["daily"]["worst_days_vs_index"].items()]
+        st.dataframe(pd.DataFrame(days, columns=["", "Date", "Gap (pts)"]), hide_index=True, width="stretch")
+    with st.expander("All statistics (same as results/.../index_compare/summary.json)"):
+        st.json(res)
+
+
 nav = st.navigation([
     st.Page(page_overview, title="Overview", icon="📊", default=True),
     st.Page(page_trades, title="Trades", icon="🧾"),
     st.Page(page_experiments, title="Experiments", icon="🧪"),
+    st.Page(page_segments, title="Segments", icon="🧩"),
+    st.Page(page_index, title="vs Nifty 500", icon="📈"),
     st.Page(page_run, title="Run a backtest", icon="⚙️"),
 ])
 choice = st.sidebar.radio("Dataset", list(DATASETS), key="dataset",
-                          help="Main = the README's headline results. 10 years = README section 6.6.")
+                          help="Main = the README's headline results. 10 years = section 6.6. 2015 index list = section 6.9 (no survivorship bias from today's list).")
 DATASET = DATASETS[choice]
 RES, DB = DATASET["res"], DATASET["db"]
 if DATASET["note"]:

@@ -2,8 +2,9 @@
 # Rebuild the database and regenerate every result in the README.
 # Usage: ./run_all.sh                  main dataset (Option A, 2021-2026) -> results/      (about a minute)
 #        DATASET=10y ./run_all.sh      10-year Yahoo dataset (Option C)   -> results/10y/
-#        SKIP_BUILD=1 ./run_all.sh     reuse the existing database (works with either dataset)
-# Inputs and the databases live in data/ (same defaults as paths.py). Both datasets show in the dashboard.
+#        DATASET=pit2015 ./run_all.sh  2015 index list, 2015-2026 (Option D) -> results/pit2015/
+#        SKIP_BUILD=1 ./run_all.sh     reuse the existing database (works with any dataset)
+# Inputs and the databases live in data/ (same defaults as paths.py). All datasets show in the dashboard.
 set -euo pipefail
 cd "$(dirname "$0")"
 PY="${PY:-.venv/bin/python}"
@@ -17,7 +18,11 @@ case "${DATASET:-main}" in
     CSV=data/nifty500_2016_2026.csv; DB=data/nifty500_10y.duckdb; OUT=results/10y
     BUILD_ARGS=(--corp-actions data/corp_actions_10y.csv --drop-rows data/bad_rows_10y.csv
                 --detected-out data/detected_actions_10y.csv) ;;
-  *) echo "Unknown DATASET=${DATASET} (use main or 10y)"; exit 1 ;;
+  pit2015)
+    CSV=data/nifty500_pit2015_prices.csv; DB=data/nifty500_pit2015.duckdb; OUT=results/pit2015
+    BUILD_ARGS=(--corp-actions data/corp_actions_pit2015.csv --drop-rows data/bad_rows_pit2015.csv
+                --detected-out data/detected_actions_pit2015.csv) ;;
+  *) echo "Unknown DATASET=${DATASET} (use main, 10y or pit2015)"; exit 1 ;;
 esac
 
 echo "== self-tests"
@@ -26,6 +31,10 @@ $PY tests/test_csv_loader.py
 
 if [ -z "${SKIP_BUILD:-}" ]; then
   if [ ! -f "$CSV" ]; then
+    if [ "${DATASET:-main}" = "pit2015" ]; then
+      echo "Missing $CSV. Build it first (needs yfinance; ~30 min the first time): $PY pit_universe.py"
+      exit 1
+    fi
     if [ "${DATASET:-main}" = "10y" ]; then
       echo "Missing $CSV. Download it first (needs pip install yfinance, ~40 s):"
       echo "  $PY nifty500_downloader.py --start 2016-11-22 --end 2026-11-22"

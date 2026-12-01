@@ -1,0 +1,30 @@
+symbol,ex_date,factor,note
+ADANIENT,2015-06-03,0.6125073505025806,demerger (Adani Ports / transmission businesses); factor = price ratio
+MASTEK,2015-06-12,0.34002963710388223,demerger of Majesco; factor = price ratio
+DHFL,2015-09-09,0.5,"ASSUMED 1:1 bonus: price halved on normal volume, no crisis then (NSE raw)"
+IDFC,2015-10-01,0.4278624601205246,demerger of IDFC Bank (NSE raw); factor = price ratio
+JSL,2015-11-19,0.391304347826087,demerger of Jindal Stainless (Hisar); factor = price ratio
+ABIRLANUVO,2016-01-20,0.4270775338287623,"ASSUMED corporate action: -57% for a large F&O stock, non-standard ratio (NSE raw); factor = price ratio"
+MINDTREE,2016-03-09,0.5,"1:1 bonus, volume doubles after (NSE raw)"
+DISHMAN,2016-05-02,0.5,1:1 bonus (NSE raw)
+FEL,2016-05-11,0.12578616175729648,demerger of Future Retail; factor = price ratio
+TECHNO,2016-09-06,0.5,"1:1 bonus, volume doubles after (NSE raw)"
+MANDHANA,2016-09-22,0.3505535055350553,demerger of Mandhana Retail (NSE raw); factor = price ratio
+SINTEX,2017-05-25,0.24831892411143133,demerger of Sintex Plastics (NSE raw); factor = price ratio
+GRUH,2018-06-06,0.5,1:1 bonus (NSE raw)
+ABREL,2019-10-11,0.4464406731264459,reused from corp_actions_10y.csv (Yahoo unadjusted)
+PEL,2022-08-30,0.5520633272774461,demerger of Piramal Pharma (NSE raw); factor = price ratio
+NIITLTD,2023-06-08,0.23865319129321427,demerger of NIIT Learning Systems; factor = price ratio
+MOTILALOFS,2024-01-01,0.25,reused from corp_actions_10y.csv (Yahoo unadjusted)
+SANOFI,2024-06-13,0.646607317563597,demerger of consumer healthcare; factor = price ratio
+RAYMOND,2024-07-11,0.6341053790766362,demerger of Raymond Lifestyle; factor = price ratio
+STAR,2024-12-06,0.4596141126516434,demerger of OneSource; factor = price ratio
+KESORAMIND,2025-03-03,0.05118514137424555,cement business transferred to UltraTech (holders got UltraTech shares); factor = price ratio
+RAYMOND,2025-05-14,0.3523620756899903,demerger of Raymond Realty; factor = price ratio
+TMPV,2025-10-14,0.59849,reused from corp_actions_10y.csv (Yahoo unadjusted)
+SKFINDIA,2025-10-15,0.45245987612306354,demerger of industrial business; factor = price ratio
+ALLCARGO,2025-11-12,0.35075289309375335,"demerger (low-volume -65%, no recovery); factor = price ratio"
+TRENT,2026-01-01,0.6666666666666666,reused from corp_actions_10y.csv (Yahoo unadjusted)
+VEDL,2026-04-30,0.35102,reused from corp_actions_10y.csv (Yahoo unadjusted)
+HEGAM,2026-09-07,0.3737727596389032,reused from corp_actions_10y.csv (Yahoo unadjusted)
+TECHM,2026-11-19,0.5,"1:1 bonus not yet adjusted by Yahoo (ratio 0.49, 3.5x volume)"
