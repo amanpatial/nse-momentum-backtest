@@ -15,21 +15,11 @@ import pandas as pd
 
 import backtest as bt
 import paths
+from backtest import every_n_days
 from stoploss_backtest import load, simulate
 
 LOOKBACK = {"3M": 63, "6M": 126, "12M": 252}
 VARIANTS = [("3M", "month-end"), ("3M", 30), ("3M", 45), ("6M", 30), ("6M", 45), ("12M", 30), ("12M", 45)]
-
-
-def every_n_days(dates, start, n):
-    """Review dates: first trading day on/after start, then every n calendar days."""
-    out, t = [], pd.Timestamp(start)
-    while True:
-        later = dates[dates >= t]
-        if not len(later):
-            return out
-        out.append(later[0])
-        t = later[0] + pd.Timedelta(days=n)
 
 
 def main():

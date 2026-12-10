@@ -22,6 +22,9 @@ everything else is downloaded or rebuilt, so the folder looks almost empty on Gi
 | `nifty500_2015list_2015_2026.csv` | no (~95 MB) | Yahoo prices for the 422 companies of the 2015 list it still has |
 | `raw/` | no (~270 MB) | NSE daily bhavcopy zips, 2015-2026 (2,881 days), for the 78 delisted / merged companies |
 | `nifty500_pit2015_prices.csv`, `nifty500_pit2015.duckdb` | no | Combined point-in-time prices (all 500 companies) and its database |
+| `Nifty 250 Stock Data_ Jan 2015_Trading_View /` | no | TradingView daily exports, one CSV per stock (250 stocks of the 2015 list, A-M), added by hand (Option E) |
+| `nifty250_tv_prices.csv`, `nifty250_tv.duckdb`, `detected_actions_nifty250tv.csv` | no | Built from the TradingView folder by `DATASET=nifty250tv ./run_all.sh` |
+| `nifty50_index_2013.csv` | no | Nifty 50 closes from 2013 (Yahoo), for the 200-day EMA market filter in `grid.py` |
 | `nifty500_index.csv`, `nifty50_index.csv` | no | Nifty 500 / Nifty 50 index closes from Yahoo, cached for the index comparison and the market filter |
 
 ## Get the data and rebuild

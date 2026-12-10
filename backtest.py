@@ -23,7 +23,14 @@ import paths
 class Cfg:
     """Strategy settings: ranking, portfolio size, liquidity/volatility filters, costs, dates."""
     lookback: int = 63         # ~3 months of trading days
-    skip: int = 0              # no skip: rank on the last 3 months
+    skip: int = 0              # skip the most recent N trading days in the signal (21 = "12-1" momentum)
+    # --- ranking add-ons (all off by default = rank by plain ROC over `lookback`; see ranking_score) ---
+    lookbacks: str = ""        # blend several lookbacks, e.g. "126,252" (6M + 12M); "" = just `lookback`
+    risk_adjusted: bool = False  # divide each ROC by annualised volatility of daily returns (past 252 days)
+    smoothness: bool = False   # add "frog in the pan" smoothness: sign(ROC) x (% up days - % down days)
+    near_high: bool = False    # add closeness to the 52-week high: close / max close of the past 252 days
+    review_days: int = 0       # review frequency: 0 = last trading day of each month; N = every N calendar days
+                               # from the start date (first trading day on/after each date)
     top_n: int = 20            # portfolio size
     buffer: int = 30           # a holding is sold only if its rank falls below this
     min_adtv_cr: float = 0.5   # min 20d avg traded value, INR crore
@@ -31,7 +38,9 @@ class Cfg:
     max_vol_pctile: float = 1.0  # volatility filter: keep stocks at or below this percentile of
                                  # trailing vol among eligible stocks (0.8 = drop top 20%); 1.0 = off
     vol_window: int = 63       # trading days for trailing annualised volatility
-    vol_freq: str = "daily"    # returns used for volatility: "daily" or "weekly" (5-trading-day)
+    vol_freq: str = "daily"    # volatility measure: "daily" / "weekly" (5-trading-day) return std over vol_window
+                               # trading days, or "tv_month" / "tv_week": TradingView screener "Volatility M / W"
+                               # (mean daily (high-low)/low % over 30 / 7 calendar days; vol_window ignored)
     segment: str = "all"       # size segment to trade: "all", "large", "mid" or "small"
     segment_method: str = "official"  # "official": today's NSE Nifty 100 / Midcap 150 / Smallcap 250
                                       # lists (look-ahead bias); "liquidity": rank by 20d traded value
@@ -39,7 +48,7 @@ class Cfg:
     market_ema: int = 0        # market filter: hold cash while the index closes below its N-day EMA (0 = off)
     market_index: str = "nifty50"   # index for the filter: "nifty50" or "nifty500"
     market_check: str = "daily"     # "daily": act the day after any close below/above the EMA;
-                                    # "monthly": only check at the month-end review
+                                    # "monthly": only check at the reviews (month-end or every review_days)
     cash_rate: float = 0.06    # annual return on cash while out of the market (deposit / liquid fund)
     cost_bps: float = 40.0     # per unit of one-way turnover (fees+STT+impact)
     start: str = "2016-04-01"
@@ -64,22 +73,107 @@ def month_ends(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
     return index.to_series().groupby([index.year, index.month]).tail(1).index
 
 
-def signals(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg):
+def every_n_days(dates: pd.DatetimeIndex, start, n: int) -> list:
+    """Review dates: first trading day on/after start, then every n calendar days."""
+    out, t = [], pd.Timestamp(start)
+    while True:
+        later = dates[dates >= t]
+        if not len(later):
+            return out
+        out.append(later[0])
+        t = later[0] + pd.Timedelta(days=n)
+
+
+def review_dates(index: pd.DatetimeIndex, cfg: Cfg) -> pd.DatetimeIndex:
+    """Review dates for cfg: month-ends (review_days == 0) or every review_days calendar days,
+    anchored at cfg.start (or the first date in the data, if later)."""
+    if not cfg.review_days:
+        return month_ends(index)
+    return pd.DatetimeIndex(every_n_days(index, max(pd.Timestamp(cfg.start), index[0]), cfg.review_days))
+
+
+def signals(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg, high: pd.DataFrame | None = None,
+            low: pd.DataFrame | None = None):
     """Inputs for ranking: gap-filled prices, momentum signal, ADTV (Rs crore), volatility (None if off).
-    Every engine (run, trade export, stop-loss simulator) uses this, so they rank identically."""
+    Every engine (run, trade export, stop-loss simulator) uses this, so they rank identically.
+    high / low are needed only for the TradingView volatility measures (vol_freq "tv_month" / "tv_week")."""
     px_f = px.ffill(limit=5)  # bridge short gaps only; longer gaps = suspended
-    sig = px_f.shift(cfg.skip) / px_f.shift(cfg.lookback) - 1
+    sig = ranking_score(px_f, cfg)
     adtv = to.rolling(cfg.adtv_window, min_periods=cfg.adtv_window // 2).mean() / 1e7
-    vol = volatility(px_f, cfg) if cfg.max_vol_pctile < 1.0 else None
+    vol = volatility(px_f, cfg, high, low) if cfg.max_vol_pctile < 1.0 else None
     return px_f, sig, adtv, vol
 
 
-def volatility(px_f: pd.DataFrame, cfg: Cfg) -> pd.DataFrame:
+def zscore(df: pd.DataFrame) -> pd.DataFrame:
+    """Cross-sectional z-score per date (row), clipped at +/-3 like NSE's momentum indices."""
+    return df.sub(df.mean(axis=1), axis=0).div(df.std(axis=1), axis=0).clip(-3, 3)
+
+
+def ranking_lookbacks(cfg: Cfg) -> list:
+    """Lookbacks (trading days) used for ranking: cfg.lookbacks if set, else [cfg.lookback]."""
+    return [int(x) for x in str(cfg.lookbacks).split(",") if x.strip()] or [cfg.lookback]
+
+
+def ranking_score(px_f: pd.DataFrame, cfg: Cfg) -> pd.DataFrame:
+    """Score used to rank stocks (higher = better); only past data at each date.
+    Default (no add-ons): plain ROC = close(t - skip) / close(t - lookback) - 1, exactly as before.
+    Add-ons, each a component z-scored across stocks per date, then averaged:
+      * lookbacks "126,252": one ROC component per lookback (6M and 12M)
+      * risk_adjusted: each ROC divided by annualised std of daily returns over the past 252 days
+        (as NSE's Nifty200 Momentum 30 index does)
+      * smoothness ("frog in the pan", Da-Gurun-Warachka 2014): sign(ROC) x (share of up days - share of down
+        days) over the longest lookback; rising on many small up days scores higher than a few jumps
+      * near_high (George-Hwang 2004): close / highest close of the past 252 days (1.0 = at the high)
+    A stock needs every component to have a score."""
+    lbs = ranking_lookbacks(cfg)
+    ret = px_f.pct_change(fill_method=None)
+    vol = ret.rolling(252, min_periods=200).std() * np.sqrt(252) if cfg.risk_adjusted else None
+    mom = []
+    for lb in lbs:
+        roc = px_f.shift(cfg.skip) / px_f.shift(lb) - 1
+        mom.append(roc / vol if vol is not None else roc)
+    extra = []
+    if cfg.smoothness:
+        lb, r = max(lbs), ret.shift(cfg.skip)
+        n = r.notna().rolling(lb - cfg.skip, min_periods=int((lb - cfg.skip) * 0.8)).sum()
+        up = (r > 0).rolling(lb - cfg.skip).sum() / n
+        down = (r < 0).rolling(lb - cfg.skip).sum() / n
+        roc_long = px_f.shift(cfg.skip) / px_f.shift(lb) - 1
+        extra.append(np.sign(roc_long) * (up - down))          # = -ID in the paper: higher = smoother
+    if cfg.near_high:
+        extra.append(px_f / px_f.rolling(252, min_periods=200).max())
+    if len(mom) == 1 and not extra:
+        return mom[0]                    # one lookback, no add-ons: plain (or risk-adjusted) ROC, no z-scoring
+    comps = [zscore(m) for m in mom] + [zscore(e) for e in extra]
+    total = comps[0]
+    for x in comps[1:]:
+        total = total + x                                       # NaN if any component is missing
+    return total / len(comps)
+
+
+TV_VOL_DAYS = {"tv_month": 30, "tv_week": 7}   # TradingView screener Volatility M / W windows, calendar days
+
+
+def tv_volatility(high: pd.DataFrame, low: pd.DataFrame, days: int) -> pd.DataFrame:
+    """TradingView screener "Volatility" (support article 43000635876): for each date, the mean of the daily range
+    (high - low) / |low| x 100 over the bars in the last `days` CALENDAR days (30 = Volatility M, 7 = W).
+    A daily %, not annualised. Needs at least a third of the expected bars (e.g. 7 of ~21 for a month)."""
+    rng = (high - low) / low.abs() * 100
+    return rng.rolling(f"{days}D", min_periods=max(2, round(days * 252 / 365 / 3))).mean()
+
+
+def volatility(px_f: pd.DataFrame, cfg: Cfg, high: pd.DataFrame | None = None,
+               low: pd.DataFrame | None = None) -> pd.DataFrame:
     """Trailing annualised volatility over the last cfg.vol_window trading days (needs 80% of the data).
     daily : std of the daily returns in the window x sqrt(252).
     weekly: std of the non-overlapping 5-trading-day returns ending on each date
             (d-5..d, d-10..d-5, ...; round(vol_window / 5) of them, 63 days -> 13 weeks) x sqrt(52).
-            Weeks are anchored on the review date itself, so no future data is used."""
+            Weeks are anchored on the review date itself, so no future data is used.
+    tv_month / tv_week: TradingView screener Volatility M / W (tv_volatility); needs high and low."""
+    if cfg.vol_freq in TV_VOL_DAYS:
+        if high is None or low is None:
+            raise ValueError(f"vol_freq={cfg.vol_freq!r} needs daily high and low prices (pass high=, low=)")
+        return tv_volatility(high.reindex(px_f.index), low.reindex(px_f.index), TV_VOL_DAYS[cfg.vol_freq])
     if cfg.vol_freq == "daily":
         r = px_f.pct_change(fill_method=None)
         return r.rolling(cfg.vol_window, min_periods=int(cfg.vol_window * 0.8)).std() * np.sqrt(252)
@@ -91,7 +185,7 @@ def volatility(px_f: pd.DataFrame, cfg: Cfg) -> pd.DataFrame:
         mean = sum(w.fillna(0.0) for w in weeks) / cnt
         var = sum(((w - mean) ** 2).fillna(0.0) for w in weeks) / (cnt - 1)
         return (np.sqrt(var) * np.sqrt(52)).where(cnt >= int(n * 0.8))
-    raise ValueError(f"vol_freq must be 'daily' or 'weekly', got {cfg.vol_freq!r}")
+    raise ValueError(f"vol_freq must be daily, weekly, tv_month or tv_week, got {cfg.vol_freq!r}")
 
 
 SEGMENT_BANDS = {"large": (1, 100), "mid": (101, 250), "small": (251, 10**9)}   # same bands as NSE
@@ -131,11 +225,12 @@ def in_segment(d, adtv: pd.DataFrame, px: pd.DataFrame, cfg: Cfg) -> pd.Series |
 def market_on(dates: pd.DatetimeIndex, close: pd.Series, cfg: Cfg) -> pd.Series:
     """True on days the market filter allows holding stocks: index close >= its cfg.market_ema-day EMA.
     Signal at each close (or only at month-end reviews if market_check == "monthly"); the caller applies it
-    from the next day. Strategy days missing from the index series reuse the last known signal."""
+    from the next day. Strategy days missing from the index series reuse the last known signal.
+    "monthly" checks only on review dates (month-ends, or every cfg.review_days days)."""
     ema = close.ewm(span=cfg.market_ema, adjust=False).mean()
     on = (close >= ema).reindex(dates, method="ffill")
     if cfg.market_check == "monthly":
-        on = on.where(dates.isin(month_ends(dates))).ffill()
+        on = on.where(dates.isin(review_dates(dates, cfg))).ffill()
     elif cfg.market_check != "daily":
         raise ValueError(f"market_check must be daily/monthly, got {cfg.market_check!r}")
     return on.fillna(True).astype(bool)
@@ -159,6 +254,32 @@ def ranked_eligible(d, sig: pd.DataFrame, adtv: pd.DataFrame, px: pd.DataFrame,
     return s[ok].sort_values(ascending=False)
 
 
+def ineligible_reason(d, sym: str, sig: pd.DataFrame, adtv: pd.DataFrame, px: pd.DataFrame,
+                      vol: pd.DataFrame | None, cfg: Cfg) -> str:
+    """Which eligibility rule a stock failed on review date d (same tests, same order as ranked_eligible)."""
+    if pd.isna(px.at[d, sym]):
+        return "ineligible: no price that day (suspended / delisted)"
+    if pd.isna(sig.at[d, sym]):
+        return "ineligible: no momentum signal (price history gap)"
+    if not adtv.at[d, sym] >= cfg.min_adtv_cr:
+        return f"ineligible: illiquid (20d avg traded value {adtv.at[d, sym]:.2f} cr < {cfg.min_adtv_cr:g} cr)"
+    seg = in_segment(d, adtv, px, cfg)
+    if seg is not None and not seg.get(sym, False):
+        return f"ineligible: left the {cfg.segment} segment"
+    if vol is not None and cfg.max_vol_pctile < 1.0:
+        ok = (adtv.loc[d] >= cfg.min_adtv_cr) & sig.loc[d].notna() & px.loc[d].notna()
+        if seg is not None:
+            ok &= seg
+        cap = vol.loc[d][ok].quantile(cfg.max_vol_pctile)
+        v = vol.at[d, sym]
+        if pd.isna(v):
+            return "ineligible: no volatility value (price history gap)"
+        if v > cap:
+            fmt = (lambda x: f"{x:.2f}% a day") if cfg.vol_freq in TV_VOL_DAYS else (lambda x: f"{x * 100:.1f}% a year")
+            return f"ineligible: too volatile ({fmt(v)} > cut-off {fmt(cap)}, most volatile {1 - cfg.max_vol_pctile:.0%})"
+    return EXIT_INELIGIBLE
+
+
 def select_holdings(held: set, ranked: list, top_n: int, buffer: int) -> list:
     """Monthly churn with a buffer band.
     ranked: eligible symbols, best first (rank 1 = best 3M return).
@@ -178,14 +299,24 @@ def select_holdings(held: set, ranked: list, top_n: int, buffer: int) -> list:
     return keep
 
 
-def run(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg, index_close: pd.Series | None = None):
-    """Run the monthly momentum backtest; return daily net/gross/benchmark returns and positions.
+def load_high_low(db_path):
+    """Adjusted daily high and low as date x symbol tables (for the TradingView volatility measures)."""
+    con = duckdb.connect(str(db_path), read_only=True)
+    df = con.execute("select date, symbol, adj_high, adj_low from ohlc").df()
+    con.close()
+    return (df.pivot(index="date", columns="symbol", values="adj_high").sort_index(),
+            df.pivot(index="date", columns="symbol", values="adj_low").sort_index())
+
+
+def run(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg, index_close: pd.Series | None = None,
+        high: pd.DataFrame | None = None, low: pd.DataFrame | None = None):
+    """Run the momentum backtest (reviews at month-end or every cfg.review_days days); return daily net/gross/benchmark returns and positions.
     With cfg.market_ema > 0 the portfolio moves to cash (earning cfg.cash_rate) while the market filter is
     off; index_close overrides the cached index (used by tests)."""
-    px_f, sig, adtv, vol = signals(px, to, cfg)
+    px_f, sig, adtv, vol = signals(px, to, cfg, high, low)
     ret = px_f.pct_change(fill_method=None)
 
-    reb = month_ends(px.index)
+    reb = review_dates(px.index, cfg)
     w = pd.DataFrame(np.nan, index=px.index, columns=px.columns)
     members = pd.DataFrame(np.nan, index=px.index, columns=px.columns)   # segment membership per review
     held: set = set()

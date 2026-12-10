@@ -243,7 +243,10 @@ SPLIT_RATIOS = [1/2, 1/3, 1/4, 1/5, 1/10, 2/3, 3/4]  # price ratio on ex-date: s
 
 
 # Market indices from Yahoo Finance (price indices, no dividends), cached as data/<name>_index.csv
-INDEX_TICKERS = {"nifty50": "^NSEI", "nifty500": "^CRSLDX"}
+INDEX_TICKERS = {"nifty50": "^NSEI", "nifty500": "^CRSLDX",
+                 # same indices with the full Yahoo history (Nifty 50 from Sep 2007, Nifty 500 from Sep 2005), for the
+                 # long TradingView dataset; separate cache files so the 2015+ results of the other datasets don't move
+                 "nifty50_long": "^NSEI", "nifty500_long": "^CRSLDX"}
 
 
 def index_csv(name: str) -> pathlib.Path:
@@ -259,7 +262,8 @@ def load_index(name: str = "nifty500", refresh: bool = False) -> pd.Series:
     f = index_csv(name)
     if refresh or not f.exists():
         import yfinance as yf
-        d = yf.download(INDEX_TICKERS[name], start="2015-01-01", auto_adjust=False, progress=False)
+        d = yf.download(INDEX_TICKERS[name], start="2004-01-01" if name.endswith("_long") else "2015-01-01",
+                        auto_adjust=False, progress=False)
         close = d["Close"].squeeze().dropna()
         close.index = pd.to_datetime(close.index).tz_localize(None).normalize()
         f.parent.mkdir(parents=True, exist_ok=True)
