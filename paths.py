@@ -24,3 +24,14 @@ RESULTS_10Y_DIR = RESULTS_DIR / "10y"
 # Point-in-time dataset: the 2015-03-25 Nifty 500 list followed to 2026 (pit_universe.py; README section 6.9)
 DB_PIT2015 = DATA_DIR / "nifty500_pit2015.duckdb"
 RESULTS_PIT2015_DIR = RESULTS_DIR / "pit2015"
+
+# Nifty 250 (TradingView export): 250 stocks of the 2015 Nifty 500 list, Jan 2014-Dec 2026 (README section 6.12)
+TV250_SRC = DATA_DIR / "Nifty 250 Stock Data_ Jan 2015_Trading_View "   # folder of TradingView CSVs (one per stock)
+PRICES_TV250 = DATA_DIR / "nifty250_tv_prices.csv"     # built by tradingview_import.py
+DB_TV250 = DATA_DIR / "nifty250_tv.duckdb"
+RESULTS_TV250_DIR = RESULTS_DIR / "nifty250tv"
+NIFTY50_2013 = DATA_DIR / "nifty50_index_2013.csv"
+# Same 250 TradingView stocks with history from 2004 (Run a backtest from 2005; README section 6.15)
+PRICES_TV250_LONG = DATA_DIR / "nifty250_tv_long_prices.csv"
+DB_TV250_LONG = DATA_DIR / "nifty250_tv_long.duckdb"
+RESULTS_TV250_LONG_DIR = RESULTS_DIR / "nifty250tv_long"     # Nifty 50 closes from 2013 (200-day EMA warm-up for the grid)

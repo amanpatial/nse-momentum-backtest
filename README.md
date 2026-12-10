@@ -25,6 +25,15 @@ momentum still beat buy and hold, with deeper drawdowns (about -49%) and a large
 > headline return comes from survivorship bias. The volatility filter and a 200-day EMA market filter
 > ([section 6.10](#610-market-filter-go-to-cash-below-the-200--100-day-ema)) lift it to about 15% a year.
 
+**Nifty 250 TradingView study (2015-2026, sections 6.12-6.15).** 250 stocks of the 2015 Nifty 500 list (A-M half)
+from TradingView exports, tested over 144 combinations (lookback, review period, stop-loss, volatility filter, market
+filter), after Indian capital gains tax, with a "winners are never trimmed" reinvestment rule. Recommended setup:
+**12-month ROC, review every 45 days, no stop-loss, volatility filter, Nifty 50 200-day EMA market filter**:
+22.9% CAGR (19.5% after tax), Sharpe 1.28, max drawdown -34%, against 13.6% for the equal-weight universe. Also tested:
+TradingView's screener volatility (weaker), five extra ranking rules (none beat 12M ROC), a liquid-fund profit skim,
+and a long-history dataset from 2005. Recommendation and caveats: [section 6.12](#612-nifty-250-tradingview-export-full-parameter-grid-2015-2026)
+(full text in `results/nifty250tv/grid/recommendation.md` after a run).
+
 ![Dashboard overview: headline numbers and growth of Rs 1 crore vs buy and hold](docs/images/overview.png)
 *The interactive dashboard (`streamlit run dashboard.py`); more screenshots in [Dashboard](#dashboard).*
 
@@ -40,7 +49,7 @@ python3 -m venv .venv
 source .venv/bin/activate              # Windows: .venv\Scripts\activate
 pip install --upgrade pip
 pip install -r requirements.txt
-python -m pytest tests/        # no data or network needed; all 20 tests should pass
+python -m pytest tests/        # no data or network needed; all 28 tests should pass
 ```
 
 **Download the data, build the database and reproduce every result in this README** (about a minute
@@ -68,8 +77,9 @@ Your browser opens at http://localhost:8501. Press `Ctrl+C` in the terminal to s
 Notes:
 - On macOS system Python you may see a `NotOpenSSLWarning` from urllib3. It's harmless; `run_all.sh`
   hides it with `PYTHONWARNINGS=ignore`.
-- Not in git (see `.gitignore`): `.venv/`, everything in `data/` except `corp_actions.csv` (the price CSV and
-  `smallcap.duckdb`), and `results/`. All of it is downloaded or regenerated.
+- Not in git (see `.gitignore`): `.venv/`, everything in `data/` except the small reviewed files (corporate-action
+  fixes, bad-row lists, index lists, segment lists), and `results/`. All of it is downloaded or regenerated. The
+  TradingView export folder is yours to add (Option E).
 - Default file locations are defined once in `paths.py`, so scripts work from any folder.
 - Code must stay Python 3.9 compatible: modules using `X | None` hints need `from __future__ import annotations`.
 
@@ -106,21 +116,37 @@ Troubleshooting:
   (base strategy @ 40 bps or volatility filter @ 12 bps).
 - **Trades:** filter any trade log by stock, exit reason and date; P&L distribution, holding period vs
   return, best/worst stocks; download the filtered CSV.
-- **Experiments:** costs, volatility-filter heatmap, stop-loss, lookback / review-frequency variants.
+- **Experiments:** costs, volatility-filter heatmap, stop-loss, lookback / review-frequency variants, and a
+  **Parameter grid** tab (Nifty 250 dataset: heatmap of lookback × review for any stop / volatility / market setting).
 - **Experiments** also has a live **Market filter (EMA)** tab: no filter vs 200 / 100-day EMA, checked daily
   or monthly, with a chart of when the strategy was in cash (section 6.10).
 - **Segments:** the strategy run separately on large, mid and small caps, each against buy and hold of the
   same segment; switch between official NSE lists and a point-in-time liquidity rank (see section 6.7).
 - **vs Nifty 500:** daily out/under-performance against the Nifty 500 index: growth, relative performance,
   rolling 1-year gap, up-day vs down-day behaviour, daily-gap histogram, monthly heatmap (section 6.8).
-- **Run a backtest:** change lookback, portfolio size, buffer, cost, liquidity, volatility filter,
-  market-cap segment and market filter, and rerun `backtest.run()` (a few seconds), compared with the
-  default rules.
+- **All combinations:** every grid combination (Nifty 250 dataset) with robustness and after-tax columns, the
+  live-trading recommendation, filters by each option, a switch between the two volatility measures, exports
+  (filtered / full CSV, averages, offline HTML report) and a **detailed trade file** for any combination, for checking
+  trades on TradingView charts.
+- **Volatility: TV vs backtest:** the backtest's volatility (63-day return std, % a year) next to TradingView's
+  screener "Volatility 1M" (average daily high-low range, % a day) for every liquid stock on any month-end: conversion
+  (std ≈ 10 × TradingView 1M), each filter's cut-off in both units, which stocks each drops, disagreements, export,
+  and agreement over time.
+- **Run a backtest:** rerun the strategy with your own settings (a few seconds), compared with the default rules and,
+  where relevant, with the same settings minus the option being tested. Settings: lookback, review period (month-end
+  or every 15 / 30 / 45 days), start date (from 2005), portfolio size, sell rank, cost, liquidity, volatility filter
+  and measure (return std or TradingView 1M / 1W), market-cap segment, market filter, stop-loss (none / 20% / 25%),
+  reinvestment (exits only or equal-weight reset), capital gains tax, ranking add-ons (blend lookbacks, risk-adjusted,
+  skip last month, smoothness, near 52-week high) and a liquid fund (profit skim and drawdown refill). Every setting
+  has an ⓘ help bubble with its formula.
 
 The dashboard only reads `results/` and the database; it never changes them. Follows your light/dark theme.
-A **Dataset** selector in the sidebar switches every page between the three datasets: main (2021-2026),
-10-year (2017-2026, `DATASET=10y ./run_all.sh`, section 6.6) and point-in-time 2015 list (2015-2026,
-`DATASET=pit2015 ./run_all.sh`, section 6.9).
+It opens on the Nifty 250 TradingView dataset (`DEFAULT_DATASET` in `dashboard.py`).
+A **Dataset** selector in the sidebar switches every page between the five datasets: main (2021-2026),
+10-year (2017-2026, `DATASET=10y ./run_all.sh`, section 6.6), point-in-time 2015 list (2015-2026,
+`DATASET=pit2015 ./run_all.sh`, section 6.9), Nifty 250 TradingView export (2015-2026,
+`DATASET=nifty250tv ./run_all.sh`, section 6.12) and the same stocks with history from 2005
+(`DATASET=nifty250tv_long ./run_all.sh`, section 6.15).
 
 **Screenshots:**
 
@@ -156,16 +182,23 @@ docs/images/                          dashboard screenshots used in this README
 | `nifty500_downloader.py` | Optional: download ~10 years of Nifty 500 prices from Yahoo Finance into the CSV format `build-csv` reads (needs `pip install yfinance`; not used by `run_all.sh`) |
 | `pit_universe.py` | Builds the point-in-time dataset: the 2015 Nifty 500 list, renamed tickers, Yahoo prices, delisted companies from NSE files (section 6.9) |
 | `index_compare.py` | Daily out/under-performance vs the Nifty 500 index (section 6.8) |
-| `backtest.py` | Strategy rules, volatility filter, benchmarks, stats; shared helpers (`signals`, `month_ends`, `stats_row`, `add_trade_pnl`) used by every other engine |
+| `backtest.py` | Strategy rules and settings (`Cfg`), ranking score and add-ons, volatility filter (incl. TradingView measure), review schedules, market filter, benchmarks, stats; shared helpers used by every other engine |
 | `costs.py` | Zerodha delivery charges calculator (justifies `--cost-bps`) |
 | `export_trades.py` | Trade log of the main backtest (one row per buy -> sell) |
-| `stoploss_backtest.py` | Share-based engine (weights drift between reviews); optional fixed stop-loss |
+| `stoploss_backtest.py` | Share-based engine (real share holdings): stop-loss, market filter, reinvestment rule (equal-weight reset or exits only), capital gains tax, liquid fund (`LiquidCfg`) |
+| `tax.py` | Indian capital gains tax: FIFO tax lots, STCG / LTCG, cess, loss set-off and carry-forward (section 6.12) |
+| `tradingview_import.py` | Converts a folder of TradingView daily exports into the price CSV `build-csv` reads (Option E) |
+| `grid.py` | 144-combination grid (lookback × review × stop × volatility filter × market filter), before and after tax |
+| `grid_report.py` | Robustness checks for every grid combination (shifted review schedules, 20 bps, both halves) and a ranking; CSV + offline HTML report |
+| `trade_report.py` | Detailed, chart-checkable trade file for one combination, with a summary that reconciles to the final value |
+| `ranking_test.py` | Tests the ranking add-ons (risk-adjusted, blended lookbacks, 12-1, smoothness, 52-week high) against the recommended setup (section 6.13) |
 | `variants.py` | Lookback (3M/6M/12M) x review frequency (month-end/30d/45d) comparison |
 | `sweep.py` | Parameter sweeps: cost levels, volatility-filter grid |
 | `run_all.sh` | Rebuilds the database and regenerates every result |
 | `dashboard.py` | Interactive web dashboard over `results/` (see [Dashboard](#dashboard)) |
-| `data/corp_actions.csv` | Reviewed split / bonus / demerger adjustments used for the Option A build |
-| `tests/test_rules.py` | Selection rule (buffer band), volatility filter, market-cap segments, EMA market filter |
+| `data/corp_actions.csv` | Reviewed split / bonus / demerger adjustments used for the Option A build (other datasets have their own `corp_actions_*.csv`) |
+| `docs/volatility_formula.md` | Exact volatility formulas (backtest and TradingView), with a worked example and its input data |
+| `tests/test_rules.py` | Selection rule (buffer band), volatility filters (incl. TradingView), segments, market filter, review schedules, reinvestment rule, tax, ranking add-ons, liquid fund |
 | `tests/test_csv_loader.py` | Single-CSV loader: split detection and adjustment, ticker cleanup |
 | `tests/test_synthetic_pipeline.py` | End-to-end on synthetic NSE files: parse, rename, adjust, build, backtest |
 | `tests/test_download.py` | Checksum-verified data download (offline, via local file URLs) |
@@ -189,6 +222,15 @@ docs/images/                          dashboard screenshots used in this README
   reviews). `stoploss_backtest.py` / `variants.py` hold real shares that drift between reviews; their
   no-stop baseline gives almost the same result (33.3% vs 33.2% CAGR at 12 bps).
 - **Costs:** `--cost-bps` per side, charged on every rupee bought or sold. Default 40.
+
+**Configurable since** (defaults above unchanged; see sections 6.10-6.15 and the Run a backtest page):
+- **Review period:** month-end or every N calendar days (`--review-days`).
+- **Ranking:** any lookback; add-ons blend lookbacks, risk-adjust, skip the last month, add smoothness or closeness to the
+  52-week high (`backtest.ranking_score`).
+- **Filters:** volatility (return std or TradingView's range measure) and a market filter (cash below the index EMA).
+- **Share-based engine only:** stop-loss; reinvestment "exits only" (holdings are never trimmed or topped up, cash from
+  exits buys the new entrants); Indian capital gains tax paid each financial year; a liquid fund that skims 10% of each
+  +10% gain and refills on -10% / -20% falls from the last profit booking.
 
 **Benchmarks** (in every main backtest output):
 - **Buy and hold:** Rs 1 cr split equally across every stock priced at the start, never traded again, no costs.
@@ -251,6 +293,22 @@ All 500 companies are covered: 422 from Yahoo (58 under renamed tickers, via NSE
 2015-2026: 2,881 trading days). Reviewed fixes: `data/corp_actions_pit2015.csv` (29 splits, bonuses and
 demergers, each with a reason; two marked ASSUMED) and `data/bad_rows_pit2015.csv` (stale quotes).
 
+### Option E: Nifty 250 TradingView export (used in section 6.12)
+Put the TradingView daily exports (one `NSE_DLY_<SYMBOL>, 1D.csv` / `BSE_DLY_<SYMBOL>, 1D.csv` per stock,
+columns `time,open,high,low,close,Volume`) in `data/Nifty 250 Stock Data_ Jan 2015_Trading_View /`, then:
+```bash
+DATASET=nifty250tv ./run_all.sh   # tradingview_import.py -> data/nifty250_tv_prices.csv (from 2014-01-01),
+                                  # data/nifty250_tv.duckdb, results/nifty250tv/ incl. the 144-run grid (~2 min)
+```
+TradingView prices are already split/bonus-adjusted (not dividend-adjusted), so no corporate-action file
+is needed: the build flags 16 one-day drops, and all were reviewed as real moves (COVID crash days, Adani
+Feb 2023, IndusInd Mar 2025, ...). The market filter uses Nifty 50 closes from 2013
+(`data/nifty50_index_2013.csv`, downloaded by `grid.py` with yfinance if missing).
+
+**Long history (section 6.15):** `DATASET=nifty250tv_long ./run_all.sh` imports the same files from 2004 into
+`data/nifty250_tv_long.duckdb` for backtests from 2005 (one reviewed fix: `data/corp_actions_nifty250tv_long.csv`).
+Results before 2015 carry strong look-ahead bias (the stocks were picked from the 2015 index list).
+
 ## 5. Command reference
 
 **Main backtest:**
@@ -261,7 +319,12 @@ python pipeline.py backtest --out results/ [options]       # --db defaults to da
 | Option | Default | Meaning |
 |---|---|---|
 | `--lookback` | 63 | Momentum lookback, trading days (126 = 6M, 252 = 12M) |
-| `--skip` | 0 | Skip the most recent N days in the signal |
+| `--skip` | 0 | Skip the most recent N days in the signal (21 = "12-1" momentum) |
+| `--lookbacks` | "" | Blend several lookbacks, e.g. `126,252` (z-scores averaged); empty = `--lookback` only |
+| `--risk-adjusted` | false | Rank on ROC ÷ 1-year volatility of daily returns |
+| `--smoothness` | false | Add "frog in the pan" smoothness to the ranking score |
+| `--near-high` | false | Add closeness to the 52-week high to the ranking score |
+| `--review-days` | 0 | Review frequency: 0 = last trading day of each month; 15 / 30 / 45 = every N calendar days from `--start` |
 | `--top-n` | 20 | Portfolio size |
 | `--buffer` | 30 | Holdings are sold only below this rank |
 | `--min-adtv-cr` | 0.5 | Min 20-day average traded value, Rs crore |
@@ -269,12 +332,12 @@ python pipeline.py backtest --out results/ [options]       # --db defaults to da
 | `--cost-bps` | 40 | Cost per side, basis points |
 | `--max-vol-pctile` | 1.0 | Volatility filter; 0.9 = drop the 10% most volatile, 1.0 = off |
 | `--vol-window` | 63 | Trading days for volatility |
-| `--vol-freq` | daily | `daily` or `weekly` returns for volatility |
+| `--vol-freq` | daily | `daily` / `weekly` return std over `--vol-window`, or `tv_month` / `tv_week` = TradingView screener Volatility M / W (average daily high-low range over 30 / 7 calendar days) |
 | `--segment` | all | Trade only `large`, `mid` or `small` caps (benchmarks use the same segment) |
 | `--segment-method` | official | `official` (today's NSE lists, needs `python pipeline.py segments`) or `liquidity` (point-in-time rank by traded value) |
 | `--market-ema` | 0 | Market filter: hold cash while the index is below its N-day EMA (e.g. 200 or 100; 0 = off) |
-| `--market-index` | nifty50 | Index for the filter: `nifty50` or `nifty500` (downloaded from Yahoo and cached in `data/`) |
-| `--market-check` | daily | `daily` (act the day after any close across the EMA) or `monthly` (only at month-end reviews) |
+| `--market-index` | nifty50 | Index for the filter: `nifty50` or `nifty500` (downloaded from Yahoo and cached in `data/`); `nifty50_long` / `nifty500_long` = full history (from Sep 2007 / Sep 2005) |
+| `--market-check` | daily | `daily` (act the day after any close across the EMA) or `monthly` (only on review dates: month-ends, or every `--review-days`) |
 | `--cash-rate` | 0.06 | Annual return on cash while out of the market |
 | `--start` / `--end` | 2016-04-01 / none | Date range (first review is when data allows) |
 
@@ -297,6 +360,11 @@ Outputs in `--out`:
 | `python index_compare.py` | `--max-vol-pctile`, `--refresh-index` | `results/index_compare/` (daily, yearly CSV + summary) |
 | `python pipeline.py segments` | | `data/segments_nse.csv` (official large / mid / small lists) |
 | `python pit_universe.py` | | `data/nifty500_pit2015_prices.csv` (Option D) |
+| `python tradingview_import.py` | `--src <folder> --out <csv> --start 2014-01-01` | standard price CSV from TradingView exports (Option E) |
+| `python grid.py` | `--index-csv`, `--cash-rate`, `--stcg 0.20 --ltcg 0.125 --cess 0.04`, `--no-tax`, `--reinvest exits_only\|equal_weight`, `--vol-def std63\|tv_month\|tv_week` | full grid, 4 lookbacks x 3 reviews x 3 stops x vol x market filter -> `<out>/` (section 6.12) |
+| `python trade_report.py` | `--run 12M_45d_nostop_vol_mkt`, `--vol-def`, `--capital-inr` | detailed, chart-checkable trade file + summary + yearly values for one combination -> `results/nifty250tv/grid/trades_detail/` |
+| `python ranking_test.py` | `--reviews 45 15` | ranking add-ons vs the recommended setup, with the strict robustness test -> `results/nifty250tv/ranking_test/` |
+| `python grid_report.py` | `--grid <dir>`, `--cost-bps-high 20`, `--html-only` | every combination with schedule / cost robustness and a ranking -> `all_combinations.csv`, `by_setting.csv`, `report.html` |
 
 ## 6. Experiment log
 
@@ -630,9 +698,187 @@ CAGR / max drawdown at 12 bps:
 Reproduce: `python pipeline.py backtest --market-ema 200 --market-check monthly --cost-bps 12 --out results/mf200m`
 (dashboard: *Experiments -> Market filter (EMA)*, or *Run a backtest*).
 
+### 6.12 Nifty 250 (TradingView export): full parameter grid, 2015-2026
+
+**Universe:** 250 stocks exported from TradingView, Jan 2014-Dec 2026 (2014 only warms up the signals;
+trading starts 14 Jan 2015). 242 of them are in the 2015-03-25 Nifty 500 list (section 6.9), and 9 are
+delisted names priced from BSE (Gitanjali, Gammon, IVRCL, KSK, ...). It is **not the official Nifty 250
+index**: it is the alphabetical A-M half of the 2015 list (nothing from N-Z, so no Reliance, SBI, TCS,
+Maruti, ...), and ~58 A-M names are missing, many of them later delisted or merged (HDFC, DHFL, Cairn,
+Allahabad Bank, Federal Bank, Idea, ...). Expect some survivorship bias (less than Options A/C, more than D).
+
+**Grid** (`grid.py`, 144 runs, all on the same period 2015-01-14 to 2026-12-04, 11.7 years, 12 bps per side,
+share-based engine of `stoploss_backtest.py`; other rules as in section 3: ROC rank, top 20, keep to rank 30):
+
+| Setting | Values |
+|---|---|
+| ROC lookback | 3M / 6M / 9M / 12M (63 / 126 / 189 / 252 trading days) |
+| Review | every 15 / 30 / 45 calendar days |
+| Stop-loss | none / 20% / 25% below entry (intraday low, gap fills at the open) |
+| Volatility adjustment | without / with the volatility filter (drop the 10% most volatile, 63-day daily vol; section 6.5) |
+| Market filter | none / Nifty 50 daily close vs its 200-day EMA (below: sell all, cash at 6%; back above: buy the current top 20) |
+
+**Reinvestment rule** (`--reinvest exits_only`, the grid default): a holding that stays in the portfolio is never
+trimmed or topped up. Profit is booked only on an exit (rank below 30 / ineligible, stop-loss, market filter), and
+the cash from exits (plus any idle cash) is split equally across the new entrants at the review. The alternative
+`equal_weight` resets every holding to 1/20 of equity at each review (trims winners); on the recommended setup it
+makes 21.8% instead of 22.9%. Because winners are never trimmed, one stock can grow large: column
+`max_stock_weight_%` (13-45% across the grid; 16% for the recommended setup).
+
+**After tax** (`tax.py`; every run is repeated paying Indian capital gains tax each financial year: STCG 20% (held
+12 months or less), LTCG 12.5% above Rs 1.25 lakh, 4% cess, FIFO tax lots, loss set-off and carry-forward; under the
+exits-only rule the tax is paid from exit cash at the next review, so new entrants get less). Benchmarks pay LTCG once,
+when sold at the end. Not modelled: surcharge, tax on positions still open at the end; STT is treated as deductible.
+
+Benchmarks over the same period: equal-weight universe 13.6% CAGR (MaxDD -62.4%; 12.5% after tax), Nifty 50 price
+index 10.2% (-38.4%; 9.3% after tax). 131 of the 144 runs beat the equal-weight universe (122 after tax).
+
+Best runs:
+
+| Run | CAGR | After tax | Sharpe | MaxDD | Rs 1 cr -> (after tax) | Largest stock | Turnover/yr |
+|---|---|---|---|---|---|---|---|
+| **12M, 45d, no stop, vol filter, market filter** | **22.9%** | **19.5%** | **1.28** | **-34.0%** | **11.1 cr (8.05 cr)** | 16% | 10.1x |
+| 12M, 15d, no stop, vol filter, market filter | 22.5% | 19.0% | 1.25 | -28.6% | 10.7 cr (7.66 cr) | 16% | 11.8x |
+| 12M, 30d, no stop, vol filter, market filter | 21.2% | 18.2% | 1.20 | -31.8% | 9.5 cr (7.07 cr) | 17% | 10.7x |
+| 12M, 15d, no stop, vol filter (highest CAGR) | 23.5% | 20.6% | 1.08 | -40.2% | 11.8 cr (8.90 cr) | 33% | 5.7x |
+| 12M, 30d, no stop, no filters (plain rules) | 16.9% | 15.4% | 0.78 | -45.6% | 6.2 cr (5.33 cr) | 26% | 3.4x |
+| 3M, 45d, 25% stop, no filters (worst Sharpe) | 12.5% | 10.4% | 0.63 | -56.3% | 4.0 cr (3.17 cr) | 18% | 8.8x |
+
+Average effect of each setting (mean over the 72/48/36 runs that use it; CAGR / Sharpe / MaxDD):
+
+| Setting | Result |
+|---|---|
+| Lookback | 3M 15.4% / 0.82 / -47.2% · 6M 16.8% / 0.88 / -46.2% · 9M 18.2% / 0.94 / -36.0% · **12M 20.0% / 1.03 / -38.0%** |
+| Review | 15d 17.5% / 0.90 · 30d 17.5% / 0.92 · 45d 17.9% / 0.94 (no real difference) |
+| Stop-loss | **none 18.4% / 0.94** · 25% 17.5% / 0.92 · 20% 16.9% / 0.90 (drawdown unchanged, about -42%) |
+| Volatility filter | **with 19.2% / 1.02 / -38.0%** · without 16.1% / 0.82 / -45.8% |
+| Market filter | **200 EMA 17.3% / 0.98 / -37.9%** · none 17.9% / 0.86 / -45.9% |
+
+- **Longer lookbacks win**: 12M and 9M beat 3M and 6M on return, Sharpe and drawdown.
+- **The volatility filter is the biggest single improvement**: +3.1 points CAGR, smaller drawdowns.
+- **The market filter trades a little return for much smaller drawdowns** (-46% -> -38% on average); with the
+  volatility filter and 12M lookback it gives the best Sharpe (1.20-1.28) and limits concentration (the full sell-off
+  to cash resets every position). It did not help in the 2018-2020 small/midcap bear market (the Nifty 50 stayed above
+  its EMA). Checked daily it switches often (about 10-12x turnover a year).
+- **Stop-losses hurt** again, as in section 6.3: lower CAGR in 89 of 96 like-for-like comparisons, smaller drawdown in
+  only half.
+- **Review frequency does not matter on average**, and single cells move a lot with the review days: with the
+  schedule shifted 5 ways, 6M/45d/vol ranges 13.3-21.9% CAGR (its high rank by CAGR is luck), while
+  12M/45d/vol/market stays at 21.1-23.2% and 12M/15d/vol/market at 22.0-22.7%.
+- **Tax** costs 1.1-3.9 points of CAGR (about 3.4 for the top runs); the ranking hardly changes and the recommended
+  setup has the best after-tax Sharpe of all 144 (1.10).
+- Caveats: incomplete universe (above); fills at the review-day close; the market-filter cash return is
+  6% a year; one historical path.
+
+**TradingView "Volatility 1M" as the volatility measure** (`grid.py --vol-def tv_month` -> `results/nifty250tv/grid_tv1m/`).
+TradingView's screener column is not the backtest's measure: it is the average daily range (high - low) / low x 100 over
+the last 30 calendar days (TradingView support article 43000635876), while the backtest uses the standard deviation of
+daily close-to-close returns over 63 trading days. Re-running all 144 combinations with the TradingView measure:
+
+| | 63-day return std (main grid) | TradingView Volatility 1M |
+|---|---|---|
+| Filter beats no filter (72 matched pairs) | 69 / 72, +3.1 pts CAGR on average | 51 / 72, +1.0 pt |
+| Mean CAGR / Sharpe with the filter on | 19.2% / 1.02 | 17.1% / 0.92 |
+| Recommended setup (12M, 45d, vol + market filter) | 22.9% (19.5% after tax), Sharpe 1.28 | 19.9% (16.8% after tax), Sharpe 1.13 |
+
+Isolating the two differences on 12M / 30d / vol filter (no market filter): return std over 21 trading days 22.5% CAGR,
+over 63 days 21.9%; high-low range over 63 trading days 20.2%, over 30 calendar days 19.5%; no filter 16.9%. The formula,
+not the window, loses the edge: a breakout's wide up-days make the range measure drop fresh momentum winners (the stocks
+it drops from the top 30 gained 14.8% in the previous month, against 11.6% for the return std), and the range ignores
+overnight gaps (open vs previous close), where the event risk sits. The dashboard can show either grid (*All combinations*
+and *Parameter grid*: "Volatility filter measured by"), and *Run a backtest* has a *Volatility measure* choice.
+
+Full table of all 144 combinations with robustness columns (5 review schedules, 20 bps cost, after tax, 2015-2020 vs
+2021-2026, worst year, largest stock) and a ranking by mean Sharpe over the schedules:
+`results/nifty250tv/grid/report.html` (filterable, sortable; open in a browser) and `all_combinations.csv`, from
+`grid_report.py`; also in the dashboard (*All combinations* page, with exports). 12M / 15d and 12M / 45d (vol filter,
+market filter, no stop) tie for rank 1 (mean Sharpe 1.250 vs 1.249); 45d is recommended (better after tax, a third of
+the reviews). Reasoning and live-trading caveats: `results/nifty250tv/grid/recommendation.md`.
+Exact volatility formulas with a worked example (IMFA, 20 Nov 2025, sold as too volatile): `docs/volatility_formula.md`.
+Detailed trade file of the recommended combination for checking on TradingView charts (1,212 trades; every entry/exit
+price matches the TradingView close): `python trade_report.py --run 12M_45d_nostop_vol_mkt`, or *All combinations ->
+Detailed trade file* in the dashboard (any combination).
+In the dashboard, *Run a backtest* has the same options: *Reinvestment*, *Stop-loss*, *Capital gains tax*.
+
+Reproduce: Option E (`DATASET=nifty250tv ./run_all.sh`). Outputs in `results/nifty250tv/grid/`:
+`summary.csv` (one row per run), `daily_returns.csv` (with both benchmarks), `year_end_value_per_1cr.csv`,
+`benchmarks.csv`, `trades_all_runs.csv`. Dashboard: pick the **Nifty 250** dataset, *Experiments ->
+Parameter grid*.
+
+### 6.13 Ranking add-ons: risk-adjusted, blended lookbacks, 12-1, smoothness, 52-week high
+
+`python ranking_test.py` (`backtest.ranking_score`; options `--risk-adjusted`, `--lookbacks 126,252`, `--skip 21`,
+`--smoothness`, `--near-high`; dashboard *Run a backtest -> Ranking add-ons*). Base = the recommended setup from
+section 6.12 (12M ROC, vol filter, Nifty 50 200-EMA filter, no stop, exits-only reinvestment, 12 bps). Strict test: a
+variant must beat the base on the mean CAGR over 5 review schedules, in both halves, after tax, with a 5 crore
+liquidity limit, and not lower Sharpe.
+
+| Variant (45-day reviews) | CAGR | Sharpe | Max DD | Mean of 5 schedules | 2015-20 / 2021-26 | After tax |
+|---|---|---|---|---|---|---|
+| **Base: 12M ROC** | **22.9%** | 1.28 | -34.0% | **22.1%** | 14.8% / 31.6% | **19.5%** |
+| #1 risk-adjusted 12M (ROC / 1-year vol) | 21.1% | **1.31** | **-22.3%** | 20.0% | 15.0% / 27.6% | 18.0% |
+| #2 blend 6M + 12M | 19.9% | 1.14 | -37.1% | 18.9% | 11.7% / 28.7% | 17.0% |
+| #1+#2 NSE-style | 19.4% | 1.21 | -30.2% | 18.0% | 13.1% / 26.0% | 16.6% |
+| #3 skip last month (12-1) | 23.2% | 1.30 | -32.5% | 22.6% | 14.4% / 32.7% | 19.9% |
+| #4 + smoothness | 17.2% | 1.06 | -32.9% | 17.1% | 12.3% / 22.3% | 14.9% |
+| #5 + near 52-week high | 21.1% | 1.24 | -26.9% | 20.2% | 13.2% / 29.6% | 18.1% |
+| all five | 17.5% | 1.15 | -24.9% | 18.2% | 10.7% / 24.6% | 15.0% |
+
+- **No add-on passes the strict test** at 45-day or 15-day reviews (full table: `results/nifty250tv/ranking_test/summary.csv`).
+- **#3 (12-1)** is the closest: +0.5 point at 45 days, but -1.0 at 15 days and lower in 2015-2020: noise, not an edge.
+- **#1 risk-adjusted** and **#5 near 52-week high** trade return for much smaller drawdowns (45 days: -34% -> -22% and
+  -27%; 15 days: -28.6% -> -18.9% and -25.2%) with similar or higher Sharpe. Options for a lower-risk version, not alpha.
+- **#2 blend** and **#4 smoothness** are clearly worse here; combining all five is worse than the best single ones.
+- **Blend 3M + 12M** (`--lookbacks 63,252`; dashboard *Blend lookbacks* = 3M, 12M): 19.7% CAGR, Sharpe 1.13, max DD -37.5%
+  at 45 days (16.7% after tax) vs 22.9% / 1.28 / -34.0% for 12M alone; at 15 days 18.6% vs 22.5%. The 3M part hurts most
+  in 2015-2020 (8.3% vs 14.8%) and adds turnover; 3M alone makes 15.9%.
+- Caveat: the base was itself picked as the best of 144 combinations on this same data, so it has an in-sample advantage
+  over any new rule tested against it.
+
+### 6.14 Liquid fund: skim profit on each +10%, refill on drawdowns
+
+`stoploss_backtest.LiquidCfg` (dashboard: *Run a backtest -> Liquid fund*). On review days, measured on a unitised NAV of
+the trading portfolio (so money moving in or out is not profit or loss): when the NAV is +10% above the skim level,
+10% of that profit moves to a liquid fund (earning the cash rate); at -10% from the level where profit was last booked
+(the last skim; the starting capital before the first) half the fund moves back, split equally across the holdings; at
+-20% the rest. Each new skim becomes the new reference and re-arms both refills (`dd_from="last_skim"`, default;
+`"peak"` measures the falls from the highest NAV instead). The skim is raised by selling the same %
+of every holding (default) or only from exit cash at that review. All parameters are editable.
+
+By default (`skim_from_low`) the skim level follows the NAV down in a fall, so profit booking restarts at +10% from the
+lowest point instead of waiting for a new all-time high ("Restart skims from the low" in the dashboard).
+
+On the recommended setup (12M, 45d, vol + market filter, exits-only, 12 bps, 2015-2026): no liquid fund 22.9% CAGR,
+Sharpe 1.28, max drawdown -34.0%; skims restart from the low (default): 21.9%, 1.30, -33.0%, 22 skims, 2 refills;
+skims only above the last level: 22.3%, 1.30, -33.1%, 17 skims, 2 refills (both refills in 2018). Measuring the refill falls from the last
+booking or from the peak gives the same result here: the last skim before the 2018 fall was at the peak, and other falls
+(e.g. 2020) were already handled by the market filter, which had moved everything to cash. With 10% of
+each profit step the effect is small: it is a cushion, not a return booster (the fund earns 6% against the strategy's ~22%).
+
+### 6.15 Long history: the same TradingView stocks from 2005
+
+`DATASET=nifty250tv_long ./run_all.sh` imports the same TradingView files from 2004-01-01 (signals warm up in 2004) into
+`data/nifty250_tv_long.duckdb`; results in `results/nifty250tv_long/`. In the dashboard pick *Nifty 250 · 2005–2026
+(TradingView, long history)*; *Run a backtest* then starts on 1 Jan 2005 (the date picker now allows 2005 for every
+dataset). Prices after mid-2014 are identical to the 2015 dataset (checked: 758,102 rows, zero difference).
+
+- **Strong look-ahead bias before 2015.** The universe is the March 2015 Nifty 500 list (A-M half), so from 2005 to 2015 it
+  holds only companies that went on to be in the index in 2015. Read 2005-2014 results as an upper bound. 133 stocks have
+  prices in 2004, 208 in 2008, 247 in 2015.
+- **Data review:** of 24 split flags before 2014, 23 are real moves (2008 crash days, Infosys results day 2013, 63 Moons /
+  NSEL 2013, IGL 2012). One fix, marked ASSUMED in `data/corp_actions_nifty250tv_long.csv`: Ballarpur 2008-03-31, an
+  unadjusted 5-for-1 split (price 347 -> 70 after a month without trading, 16.7x volume).
+- **Market filter:** Yahoo has the Nifty 50 from 17 Sep 2007 and the Nifty 500 from 26 Sep 2005 (`data/nifty50_long_index.csv`,
+  `nifty500_long_index.csv`, used only by this dataset). Until the EMA has about 200 days of data the filter counts as
+  "on" (invested); the dashboard warns when the start date is earlier.
+- Recommended setup on the page (12M, 45-day reviews, vol filter, Nifty 50 200-EMA, exits-only, 12 bps, 2005-2026): 30.4%
+  CAGR, Sharpe 1.6, max drawdown -38.6%; equal-weight benchmark 18.2% (-68.3%). The jump from 22.9% (2015-2026) is mostly
+  the look-ahead bias above.
+
 ### 6.11 Ideas not yet tested
-- Capital gains tax (STCG 20% on realized strategy gains each year, LTCG 12.5% on buy and hold at exit).
 - Trailing stop-loss.
+- Liquidity-aware sizing: cap each order at about 2% of the stock's daily traded value (the 12M setup's backtest gets
+  1-2 points of CAGR from thin stocks; see the 5 crore liquidity columns in sections 6.12-6.13).
 - Next-day open fills instead of ranking-day close.
 - Index membership updated every six months (true point-in-time universe; needs historical index changes).
 - An "exclude distressed stocks" rule (e.g. minimum price or a debt / profitability screen), suggested by
@@ -645,7 +891,10 @@ Reproduce: `python pipeline.py backtest --market-ema 200 --market-check monthly 
   uses today's index list, so its survivorship bias is larger.
 - The point-in-time dataset (section 6.9) holds the 2015 list fixed and never adds new companies, which
   biases it the other way.
-- Fills at the ranking-day close; capital gains tax not modelled; flat cost for every stock and trade size.
+- Fills at the ranking-day close; flat cost for every stock and trade size. Capital gains tax is modelled only in the
+  share-based engine (grid, Run a backtest with tax on), without surcharge and without tax on positions still open.
+- Nifty 250 TradingView data (sections 6.12-6.15): only the A-M half of the 2015 index list with ~58 names missing, and
+  results before 2015 in the long-history dataset have strong look-ahead bias.
 - Delisted stocks: returns after the last trading day count as 0 (optimistic).
 - Benchmarks are equal-weight / buy-and-hold of the same universe, not Nifty Smallcap 250 TRI.
 - Traded value in Option A is close x volume (proxy).

@@ -74,7 +74,8 @@ def main():
     p.add_argument("--out", default=str(paths.RESULTS_DIR))
     for k, v in bt.Cfg().__dict__.items():
         if v is not None:
-            p.add_argument(f"--{k.replace('_', '-')}", type=type(v), default=v)
+            typ = (lambda x: str(x).lower() in ("1", "true", "yes", "on")) if isinstance(v, bool) else type(v)
+            p.add_argument(f"--{k.replace('_', '-')}", type=typ, default=v)
     p.add_argument("--end", default=None)
 
     a = ap.parse_args()
@@ -99,7 +100,8 @@ def main():
     elif a.cmd == "backtest":
         cfg = bt.Cfg(**{k: getattr(a, k) for k in bt.Cfg().__dict__})
         px, to = bt.load_panel(a.db)
-        out, _ = bt.run(px, to, cfg)
+        hl = bt.load_high_low(a.db) if cfg.vol_freq in bt.TV_VOL_DAYS else (None, None)
+        out, _ = bt.run(px, to, cfg, None, *hl)
         res = bt.report(out, cfg)
         d = pathlib.Path(a.out)
         d.mkdir(parents=True, exist_ok=True)
