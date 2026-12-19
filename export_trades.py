@@ -43,7 +43,7 @@ def main():
     for d in reb:
         if d not in w.index or not (w.loc[d] > 0).any():
             continue
-        s = bt.ranked_eligible(d, sig, adtv, px, vol, cfg)
+        s = bt.ranked_eligible(d, sig, adtv, px, vol, cfg, set(open_tr))
         rank = s.rank(ascending=False, method="first")
         held = set(w.loc[d][w.loc[d] > 0].index)
         for sym in list(open_tr):            # exits

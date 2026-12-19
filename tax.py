@@ -34,6 +34,16 @@ class TaxCfg:
     long_term_days: int = 365         # held more than this many days = long-term
 
 
+# Foreign-listed ETFs (e.g. US-listed country ETFs bought under LRS), bought from 1 Apr 2023 onwards / sold from
+# 23 Jul 2024: short-term (held 24 months or less) is taxed at the slab rate, long-term at 12.5% without
+# indexation, and there is no Rs 1.25 lakh exemption (that is only for STT-paid Indian equity, section 112A).
+def foreign_etf(slab_rate: float = 0.30, ltcg_rate: float = 0.125, cess: float = 0.04,
+                capital_inr: float = 1e7) -> TaxCfg:
+    """TaxCfg for foreign ETFs held by an Indian resident (slab-rate STCG, 24-month long-term threshold)."""
+    return TaxCfg(stcg_rate=slab_rate, ltcg_rate=ltcg_rate, cess=cess, ltcg_exemption_inr=0.0,
+                  capital_inr=capital_inr, long_term_days=730)
+
+
 def fy_of(d: pd.Timestamp) -> str:
     """Indian financial year label of a date, e.g. 2015-06-30 -> 'FY2015-16'."""
     y = d.year if d.month >= 4 else d.year - 1
@@ -43,8 +53,11 @@ def fy_of(d: pd.Timestamp) -> str:
 class TaxBook:
     """Tax lots, realised gains per financial year, loss carry-forward and the tax bill."""
 
-    def __init__(self, cfg: TaxCfg):
+    def __init__(self, cfg: TaxCfg, fx: pd.Series | None = None):
+        """fx: optional rupees per unit of the price currency by date (1.0 at the start); lots, gains and tax are
+        then kept in rupees, and pay() converts the tax back to the price currency at that day's rate."""
         self.cfg = cfg
+        self.fx = fx
         self.lots: dict[str, deque] = {}
         self.st = self.lt = 0.0            # realised gains in the current financial year
         self.cf_st = self.cf_lt = 0.0      # losses carried forward
@@ -54,6 +67,8 @@ class TaxBook:
 
     def buy(self, sym: str, n: float, unit_cost: float, d) -> None:
         """Add a lot of n shares at unit_cost (price incl. buy cost) bought on d."""
+        if self.fx is not None:
+            unit_cost *= self.fx.at[pd.Timestamp(d)]
         if n > 0:
             self.lots.setdefault(sym, deque()).append([n, unit_cost, pd.Timestamp(d)])
 
@@ -61,6 +76,8 @@ class TaxBook:
         """Sell n shares at unit_proceeds (price net of sell cost) on d, FIFO; book short/long-term gains."""
         q = self.lots.get(sym)
         d = pd.Timestamp(d)
+        if self.fx is not None:
+            unit_proceeds *= self.fx.at[d]
         while n > 1e-12 and q:
             lot = q[0]
             take = min(n, lot[0])
@@ -97,12 +114,14 @@ class TaxBook:
         self.pending += tax
         return tax
 
-    def pay(self, cap: float | None = None) -> float:
-        """Return the tax to deduct from cash now: all that is pending, or at most cap (the rest stays pending)."""
-        x = self.pending if cap is None else min(self.pending, max(cap, 0.0))
+    def pay(self, cap: float | None = None, d=None) -> float:
+        """Return the tax to deduct from cash now: all that is pending, or at most cap (the rest stays pending).
+        With fx, the tax is in rupees and cap / the result are in the price currency, converted at date d."""
+        rate = self.fx.at[pd.Timestamp(d)] if self.fx is not None else 1.0
+        x = self.pending if cap is None else min(self.pending, max(cap, 0.0) * rate)
         self.pending -= x
         self.paid += x
-        return x
+        return x / rate
 
     def log_df(self, capital_inr: float | None = None) -> pd.DataFrame:
         """Per-year log; amounts in Rs crore when capital_inr is given, else in portfolio units."""
