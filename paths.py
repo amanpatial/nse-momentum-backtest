@@ -10,6 +10,7 @@ DATA_DIR = ROOT / "data"
 PRICES_CSV = DATA_DIR / "nifty500_5yr_data.csv"        # downloaded input (Option A), not in git
 CORP_ACTIONS = DATA_DIR / "corp_actions.csv"           # reviewed split/bonus fixes, in git
 DETECTED_ACTIONS = DATA_DIR / "detected_actions.csv"   # written by the build, for review
+NIFTY50_TV_CSV = DATA_DIR / "external" / "nifty50_tradingview.csv"   # user-supplied TradingView export, not in git
 DB = DATA_DIR / "smallcap.duckdb"                      # built by the pipeline, not in git
 RAW_DIR = DATA_DIR / "raw"                             # NSE bhavcopy downloads (Option B)
 UNIVERSE_CSV = DATA_DIR / "universe.csv"               # selected universe (Option B)
@@ -34,4 +35,12 @@ NIFTY50_2013 = DATA_DIR / "nifty50_index_2013.csv"
 # Same 250 TradingView stocks with history from 2004 (Run a backtest from 2005; README section 6.15)
 PRICES_TV250_LONG = DATA_DIR / "nifty250_tv_long_prices.csv"
 DB_TV250_LONG = DATA_DIR / "nifty250_tv_long.duckdb"
-RESULTS_TV250_LONG_DIR = RESULTS_DIR / "nifty250tv_long"     # Nifty 50 closes from 2013 (200-day EMA warm-up for the grid)
+RESULTS_TV250_LONG_DIR = RESULTS_DIR / "nifty250tv_long"
+# World equity indices (TradingView exports, no volume): built by world_import.py, backtested in the dashboard
+WORLD_SRC = DATA_DIR / "International Index data"      # folder of TradingView "*, 1D.csv" index files (+ other files)
+PRICES_WORLD = DATA_DIR / "world_indices_prices.csv"
+DB_WORLD = DATA_DIR / "world_indices.duckdb"
+PRICES_WORLD_USD = DATA_DIR / "world_indices_usd_prices.csv"   # same indices in US dollars (Yahoo FX, fx.py)
+DB_WORLD_USD = DATA_DIR / "world_indices_usd.duckdb"
+WORLD_LIST = DATA_DIR / "world_indices_list.csv"       # ticker, country, currency, dates, cleaning notes
+RESULTS_WORLD_DIR = RESULTS_DIR / "world"

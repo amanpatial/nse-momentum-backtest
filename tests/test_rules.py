@@ -74,6 +74,15 @@ def test_volatility_filter_drops_most_volatile():
     on = ranked_eligible(d, sig, adtv, px, vol, Cfg(max_vol_pctile=0.8))
     assert "V0" not in on and "V8" not in on                # top 20% by vol removed
     assert list(on.index) == [s for s in syms if s not in ("V0", "V8")]   # rest keep signal order
+    held = {"V0", "V3"}
+    sold = ranked_eligible(d, sig, adtv, px, vol, Cfg(max_vol_pctile=0.8), held)
+    assert "V0" not in sold                                 # default: a volatile holding is dropped (sold)
+    kept = ranked_eligible(d, sig, adtv, px, vol, Cfg(max_vol_pctile=0.8, vol_exit=False), held)
+    assert list(kept.index) == [s for s in syms if s != "V8"]   # holding V0 stays (rank 1); V8 not held, still out
+    adtv_low = adtv.copy()
+    adtv_low["V0"] = 0.1
+    assert "V0" not in ranked_eligible(d, sig, adtv_low, px, vol, Cfg(max_vol_pctile=0.8, vol_exit=False), held)
+    # other filters (liquidity) still apply to holdings
 
 
 def test_weekly_volatility_matches_hand_calculation():
@@ -273,8 +282,8 @@ def test_exits_only_never_trims_winners_and_reinvests_exit_cash_in_new_entries()
     seen = []                                       # (date, shares dict, cash) after each review, via a probe
     orig = sb.bt.select_holdings
 
-    def probe(held, ranked, top_n, buffer):
-        out = orig(held, ranked, top_n, buffer)
+    def probe(held, ranked, top_n, buffer, entry_ok=None):
+        out = orig(held, ranked, top_n, buffer, entry_ok)
         seen.append((set(held), list(out)))
         return out
     sb.bt.select_holdings = probe
@@ -411,8 +420,391 @@ def test_liquid_fund_skims_each_10pct_and_refills_on_drawdowns():
     assert len(pk_ref) >= 1 and (pk_ref["drawdown_pct"] <= -10).all()
 
 
+def test_capital_infusion_on_nifty_falls_from_peak():
+    """Nifty rises to a peak, falls 25%, makes a new high, then falls 8%: each tier (-5/-10/-15/-20%) adds its % of the
+    portfolio once per peak, at reviews only; tiers skipped between reviews are added together; a new peak re-arms
+    them. Returns stay time-weighted (zero cost, equal-weight reset: identical to no infusion), money grows by the adds."""
+    import numpy as np
+    import pandas as pd
+    from backtest import Cfg, month_ends
+    from stoploss_backtest import InfuseCfg, simulate, xirr
+    days = pd.bdate_range("2023-01-02", periods=380)
+    syms = [f"S{i:02d}" for i in range(40)]
+    rng = np.random.default_rng(3)
+    px = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0.0005, 0.01, (380, 40)), axis=0)), index=days, columns=syms)
+    to = pd.DataFrame(1e8, index=days, columns=syms)
+    nifty = pd.Series(np.r_[np.linspace(100, 120, 100), np.linspace(120, 90, 100), np.linspace(90, 130, 80),
+                            np.linspace(130, 119.6, 100)], index=days)
+    cfg = Cfg(lookback=20, cost_bps=0, cash_rate=0.0, start="2023-01-02")
+    reb = list(month_ends(days))
+    base, _, _ = simulate(px, px, px, to, cfg, 0.0, reb)
+    same, _, _ = simulate(px, px, px, to, cfg, 0.0, reb, infuse=None)
+    assert base.equals(same)
+    r, _, td = simulate(px, px, px, to, cfg, 0.0, reb, infuse=InfuseCfg(peak_from="start"), infuse_index=nifty)
+    log = td.attrs["infuse_log"]
+    assert set(pd.to_datetime(log["date"])) <= set(reb)                               # reviews only
+    first_fall = log[pd.to_datetime(log["date"]) < days[200]]
+    assert first_fall["added_pct"].sum() == 17.5                                      # 2.5 + 5 + 5 + 5, once each
+    tiers = ", ".join(first_fall["tiers"]).split(", ")
+    assert sorted(tiers) == ["-10%", "-15%", "-20%", "-5%"]
+    assert (first_fall["fall_pct"] >= first_fall["tiers"].str.split(", ").str[-1].str[1:-1].astype(float)).all()
+    assert np.allclose(log["amount"], log["added_pct"] / 100 * log["portfolio_before"])
+    second = log[pd.to_datetime(log["date"]) > days[280]]                             # new peak 130 re-armed the tiers
+    assert second["added_pct"].sum() == 2.5 and (second["peak"] == 130).all()
+    assert np.allclose(r.values, base.reindex(r.index).values, atol=1e-12)            # time-weighted: unchanged
+    money = td.attrs["infuse_money"]
+    assert abs(money.iloc[-1] - (1 + base).prod() * 1) > 0.05                         # more money at the end
+    assert abs(td.attrs["infuse_total"] - log["amount"].sum()) < 1e-12
+    # exits only: the new money is spread over all holdings, no cash left idle
+    _, _, td_x = simulate(px, px, px, to, cfg, 0.0, reb, reinvest="exits_only",
+                          infuse=InfuseCfg(peak_from="start"), infuse_index=nifty)
+    assert len(td_x.attrs["infuse_log"]) == len(log)
+    # xirr: 1 in, 1.1 out a year later = 10%
+    assert abs(xirr([(pd.Timestamp("2020-01-01"), -1.0), (pd.Timestamp("2020-12-31"), 1.1)]) - 0.1) < 1e-3
+
+
 if __name__ == "__main__":
     for k, v in list(globals().items()):
         if k.startswith("test_"):
             v()
             print("ok", k)
+
+
+def test_volume_filter_applies_to_new_entries_only():
+    """entry_ok limits new buys; holdings within the buffer are kept even if they fail it; empty slots stay empty."""
+    ranked = [f"S{i}" for i in range(1, 41)]
+    held = {"S2", "S25"}                                    # S25 fails the filter but is held within rank 30
+    ok = {"S1", "S5", "S35"}
+    out = select_holdings(held, ranked, 5, 30, ok)
+    assert out == ["S2", "S25", "S1", "S5", "S35"]          # S35 (rank 35) allowed: no rank cap here
+    assert select_holdings(held, ranked, 5, 30, {"S1"}) == ["S2", "S25", "S1"]   # nothing else qualifies
+
+
+def test_volume_ratio_and_entry_allowed():
+    import numpy as np
+    import pandas as pd
+    from backtest import Cfg, entry_allowed, volume_ratio
+    idx = pd.bdate_range("2024-01-01", periods=80)
+    vol = pd.DataFrame({"A": [100.0] * 60 + [200.0] * 20, "B": [100.0] * 80, "C": [np.nan] * 80}, index=idx)
+    cfg = Cfg(vr_min=1.2)
+    vr = volume_ratio(vol, cfg)
+    d = idx[-1]
+    assert abs(vr.loc[d, "A"] - 200 / ((40 * 100 + 20 * 200) / 60)) < 1e-12   # 20D avg / 60D avg (incl. last 20)
+    assert vr.loc[d, "B"] == 1.0 and np.isnan(vr.loc[d, "C"])
+    ranked = pd.Series([3.0, 2.0, 1.0], index=["B", "C", "A"])
+    assert entry_allowed(d, ranked, vr, cfg) == {"A"}                    # 1.5 > 1.2; B = 1.0 fails; C no data
+    assert entry_allowed(d, ranked, vr, Cfg(vr_min=1.2, vr_max_rank=2)) == set()   # A ranks 3rd
+    assert entry_allowed(d, ranked, vr, Cfg()) is None                    # filter off
+
+
+def test_put_hedge_pricing_expiries_and_sizing():
+    """Black-Scholes put vs a hand value, quarterly expiry dates, budget-capped cover and the expiry payout."""
+    import pandas as pd
+    from hedge import HedgeCfg, PutHedge, bs_put, quarterly_expiries
+    # r = q = 0, S = K = 100, sigma = 20%, T = 1: ATM put = 100 * (2 N(0.1) - 1) = 7.9656
+    assert abs(bs_put(100, 100, 1.0, 0.2, 0.0, 0.0) - 7.9656) < 1e-3
+    assert bs_put(100, 90, 0.0, 0.2, 0.0, 0.0) == 0.0 and bs_put(80, 90, 0.0, 0.2, 0.0, 0.0) == 10.0
+    days = pd.bdate_range("2020-01-01", "2025-12-31")
+    exp = quarterly_expiries(days)
+    assert pd.Timestamp("2020-03-26") in exp                 # last Thursday of Mar 2020
+    assert pd.Timestamp("2025-12-30") in exp                 # last Tuesday of Dec 2025 (after the switch)
+    assert len(exp) == 24
+    idx = pd.Series(10000.0, index=days)
+    vix = pd.Series(15.0, index=days)
+    h = PutHedge(HedgeCfg(budget=0.005, otm=0.05, skew=0.02), idx, vix, days)
+    d = pd.Timestamp("2020-03-26")
+    h.bought_any = True
+    prem = h.buy(d, 1.0, 0.9)                                # portfolio 1.0, 0.9 invested; 17% vol -> ~1% put
+    assert abs(prem - 0.005) < 1e-12                         # full cover costs more than 0.5%: capped
+    assert 0 < h.units * 10000 < 0.9                         # so only part of the invested value is hedged
+    assert h.K == 9500 and h.expiry == pd.Timestamp("2020-06-25")
+    units = h.units
+    assert h.settle(h.expiry - pd.Timedelta(days=1)) == 0.0  # not expired yet
+    h.S[h.expiry] = 8000.0                                   # Nifty 8000 at expiry: payout = units x 1500
+    assert abs(h.settle(h.expiry) - units * 1500) < 1e-12 and h.units == 0
+    cheap = PutHedge(HedgeCfg(budget=0.05), idx, vix, days)  # 5% budget: full cover affordable
+    cheap.bought_any = True
+    p2 = cheap.buy(d, 1.0, 0.9)
+    assert abs(cheap.units * 10000 - 0.9) < 1e-12 and p2 < 0.05
+
+
+def test_chandelier_weekly_line_ratchet_and_exit_signal():
+    """Weekly bars from daily data; line = highest close(n) - mult x Wilder ATR(n), ratcheted up; exit = close < prev line."""
+    import numpy as np
+    import pandas as pd
+    from chandelier import ChandelierCfg, chandelier, weekly_bars
+    days = pd.bdate_range("2024-01-01", "2024-03-29")            # Mon .. Fri, 13 full weeks
+    wk_close = [100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 100, 99]
+    c = pd.Series(np.repeat(wk_close, 5), index=days, dtype=float)
+    close = c.to_frame("A")
+    high, low = close + 1, close - 1                             # each day's range = 2
+    wh, wl, wc = weekly_bars(close, high, low)
+    assert list(wc.index) == list(days[4::5])                   # dated on Fridays
+    assert wc["A"].tolist() == wk_close and (wh["A"] - wl["A"]).eq(2).all()
+    cfg = ChandelierCfg(period=3, mult=2.0)
+    line, ex = chandelier(close, high, low, cfg)
+    tr = pd.Series([2.0] + [max(2.0, abs(wh["A"].iloc[t] - wc["A"].iloc[t - 1]), abs(wl["A"].iloc[t] - wc["A"].iloc[t - 1]))
+                            for t in range(1, 13)], index=wc.index)
+    atr = tr.ewm(alpha=1 / 3, adjust=False, min_periods=3).mean()
+    raw = wc["A"].rolling(3).max() - 2 * atr
+    assert np.isnan(line["A"].iloc[1]) and abs(line["A"].iloc[2] - raw.iloc[2]) < 1e-9
+    for t in range(3, 11):                                       # rising: line = max(raw, previous line)
+        assert abs(line["A"].iloc[t] - max(raw.iloc[t], line["A"].iloc[t - 1])) < 1e-9
+    assert not ex["A"].iloc[:11].any()
+    assert ex["A"].iloc[11] and 100 < line["A"].iloc[10]          # drop to 100 closes below last week's line
+    # a week whose last trading day is not a Friday at the end of the data is unfinished: no weekly close
+    _, _, wc2 = weekly_bars(close.iloc[:-2], high.iloc[:-2], low.iloc[:-2])
+    assert wc2.index[-1] == days[-6]
+
+
+def test_chandelier_exit_ignores_rank_and_refills_at_reviews():
+    """With ce: holdings are never sold for rank, only at a weekly Chandelier exit; empty slots are filled at reviews."""
+    import numpy as np
+    import pandas as pd
+    import stoploss_backtest as sb
+    from backtest import Cfg, month_ends
+    from chandelier import ChandelierCfg, chandelier
+    rng = np.random.default_rng(3)
+    days = pd.bdate_range("2020-01-01", "2023-12-29")
+    syms = [f"S{i:02d}" for i in range(40)]
+    drift = rng.normal(0.0004, 0.0012, len(syms))
+    px = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(drift, 0.02, (len(days), len(syms))), axis=0)),
+                      index=days, columns=syms)
+    to = pd.DataFrame(1e9, index=days, columns=syms)
+    high, low = px * 1.01, px * 0.99
+    cfg = Cfg(lookback=63, top_n=5, buffer=8, cost_bps=0, start="2020-06-01")
+    reb = list(month_ends(days))
+    ce = ChandelierCfg(period=10, mult=2.0)
+    _, _, td = sb.simulate(px, px, low, to, cfg, 0.0, reb, high=high, ce=ce)
+    _, _, td_rank = sb.simulate(px, px, low, to, cfg, 0.0, reb, high=high)
+    reasons = set(td["exit_reason"].astype(str).str.replace(r"OPEN.*", "OPEN", regex=True))
+    assert reasons <= {"chandelier exit", "OPEN"} and "chandelier exit" in reasons
+    assert any(r.startswith("rank >") for r in td_rank["exit_reason"].astype(str))
+    _, ex = chandelier(px, high, low, ce)
+    for t in td[td["exit_reason"] == "chandelier exit"].itertuples():
+        assert ex.at[pd.Timestamp(t.exit_rank_date), t.symbol]       # sold on a weekly exit signal, that close
+    for t in td.itertuples():
+        assert pd.Timestamp(t.ranking_date) in reb                    # every buy happens at a review
+    held = td.groupby("ranking_date").size()
+    assert held.iloc[0] == 5 and (held <= 5).all()
+
+
+def test_chandelier_with_rank_exit_sells_on_either_rule():
+    """ce.rank_exit: rank exits at reviews AND weekly Chandelier exits both happen; never more than top_n held."""
+    import numpy as np
+    import pandas as pd
+    import stoploss_backtest as sb
+    from backtest import Cfg, month_ends
+    from chandelier import ChandelierCfg
+    rng = np.random.default_rng(3)
+    days = pd.bdate_range("2020-01-01", "2023-12-29")
+    syms = [f"S{i:02d}" for i in range(40)]
+    drift = rng.normal(0.0004, 0.0012, len(syms))
+    px = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(drift, 0.02, (len(days), len(syms))), axis=0)),
+                      index=days, columns=syms)
+    to = pd.DataFrame(1e9, index=days, columns=syms)
+    cfg = Cfg(lookback=63, top_n=5, buffer=8, cost_bps=0, start="2020-06-01")
+    _, _, td = sb.simulate(px, px, px * 0.99, to, cfg, 0.0, list(month_ends(days)), high=px * 1.01,
+                           ce=ChandelierCfg(period=10, mult=2.0, rank_exit=True))
+    why = td["exit_reason"].astype(str)
+    assert (why == "chandelier exit").any() and why.str.startswith("rank >").any()
+    open_ = td[why.str.startswith("OPEN")]
+    assert len(open_) <= 5
+
+
+def test_rolling_returns_index_alignment_and_day_stats():
+    """Rolling window = calendar months back from each day; index returns carried over missing days; hit rates."""
+    import numpy as np
+    import pandas as pd
+    import rolling
+    days = pd.bdate_range("2020-01-01", "2021-12-31")
+    r = pd.DataFrame({"a": 0.001, "b": 0.0}, index=days)
+    roll = rolling.rolling_returns(r, 12)
+    assert roll.index[0] >= pd.Timestamp("2020-12-31")             # first full 12-month window
+    d = pd.Timestamp("2021-06-15")
+    n = ((days > d - pd.DateOffset(months=12)) & (days <= d)).sum()  # trading days in the window
+    assert abs(roll.at[d, "a"] - ((1.001 ** n) - 1) * 100) < 1e-9 and roll["b"].eq(0).all()
+    close = pd.Series([100.0, 110.0, 99.0], index=pd.to_datetime(["2019-12-31", "2020-01-01", "2020-01-03"]))
+    ir = rolling.index_returns(days[:4], close)                       # 2 Jan has no quote, 6 Jan neither
+    assert np.allclose(ir.values, [0.10, 0.0, -0.10, 0.0])
+    ds = rolling.day_stats(pd.Series([0.01, -0.01, 0.0, 0.02]), pd.Series([0.0, 0.0, 0.0, 0.01]))
+    assert ds["days_ahead_%"] == 50 and ds["days_behind_%"] == 25 and abs(ds["avg_gap_ahead_pts"] - 1.0) < 1e-9
+    summ = rolling.summary(r, roll, "b")
+    assert summ.at["a", "windows_ahead_%"] == 100 and summ.at["a", "days_ahead_%"] == 100
+    yv = rolling.yearly_vs(r, roll, "a", "b")
+    assert list(yv.index) == [2020, 2021] and yv.at[2021, "Days ahead %"] == 100
+
+
+def test_quarterly_hedge_check_pays_fall_beyond_strike():
+    """Calendar-quarter check: a 20% Nifty fall with a 5%-below strike pays 15% of the hedged value; part quarters
+    at the ends are skipped; the hedged portfolio compounds payout minus premium."""
+    import pandas as pd
+    from hedge import check_summary, quarterly_check
+    days = pd.bdate_range("2019-10-01", "2020-09-30")
+    nifty = pd.Series(100.0, index=pd.bdate_range("2019-06-01", "2020-09-30"))
+    nifty[(nifty.index >= "2020-03-31") & (nifty.index < "2020-04-01")] = 80.0    # Q1 ends 20% lower
+    nifty[nifty.index >= "2020-04-01"] = 80.0
+    port = pd.Series(0.0, index=days)
+    q = quarterly_check(nifty, None, port, otm=0.05, cover=0.5, skew=0.02)
+    assert list(q["quarter"]) == ["2019Q4", "2020Q1", "2020Q2", "2020Q3"]
+    q1 = q.set_index("quarter").loc["2020Q1"]
+    assert abs(q1["beyond_strike_pct"] - 15.0) < 1e-9
+    assert abs(q1["payout"] - q1["value_start"] * 0.5 * 0.15) < 1e-12
+    assert (q.set_index("quarter").drop("2020Q1")["payout"] == 0).all()
+    assert (q["premium"] > 0).all()
+    s = check_summary(q)
+    assert abs(s["final_hedged"] - q["value_hedged"].iloc[-1]) < 1e-12 and s["final_no_hedge"] == 1.0
+    assert abs(s["net"] - (s["payout"] - s["premium"])) < 1e-12
+
+
+def test_ema_exit_signal_and_engine_sells_at_first_close_below():
+    """Daily EMA exit: the signal is close < that day's EMA (TradingView ema(), alpha = 2 / (n + 1)); in the engine a
+    holding is sold at the first such close, logged with its EMA, and the slot stays empty until the next review."""
+    import numpy as np
+    import pandas as pd
+    import backtest as bt
+    from ema_exit import EmaExitCfg, ema_exit
+    from stoploss_backtest import simulate
+    s = pd.DataFrame({"A": [10.0, 11, 12, 13, 12.0]})
+    ema, ex = ema_exit(s, EmaExitCfg(span=3))
+    a, e = 0.5, [10.0]
+    for v in s["A"][1:]:
+        e.append(a * v + (1 - a) * e[-1])
+    assert np.isnan(ema["A"][1]) and np.allclose(ema["A"][2:], e[2:])
+    assert list(ex["A"]) == [False, False, False, False, True]           # 12.0 < EMA 12.0625
+
+    dates = pd.bdate_range("2021-01-01", "2021-04-30")
+    syms = [f"S{i}" for i in range(6)]
+    close = pd.DataFrame({x: 100 * (1.001 + i / 1000) ** np.arange(len(dates)) for i, x in enumerate(syms)},
+                         index=dates)
+    drop_day = dates[dates > "2021-02-10"][0]
+    close.loc[drop_day:, "S5"] = close.loc[drop_day:, "S5"] * 0.9           # S5 (the top stock) falls 10% once
+    to = close * 0 + 1e9
+    cfg = bt.Cfg(lookback=5, top_n=2, buffer=3, start="2021-01-01", min_adtv_cr=0.0, cost_bps=0.0)
+    ret, turn, td = simulate(close, close, close, to, cfg, 0.0, ce=EmaExitCfg(span=5))
+    ema5, _ = ema_exit(close, EmaExitCfg(span=5))
+    ex = td[td["exit_reason"] == "close < EMA 5"]
+    assert len(ex) >= 1
+    t = ex.iloc[0]
+    assert t["symbol"] == "S5" and pd.Timestamp(t["exit_rank_date"]) == drop_day
+    assert abs(t["ema_line"] - ema5.at[drop_day, "S5"]) < 0.01
+    rebought = td[(td["symbol"] != "S5") & (pd.to_datetime(td["ranking_date"]) > drop_day)]
+    assert (pd.to_datetime(rebought["ranking_date"]).dt.is_month_end
+            | (pd.to_datetime(rebought["ranking_date"]) == pd.to_datetime(rebought["ranking_date"]) + pd.offsets.BMonthEnd(0))).all()
+
+
+def test_ema_exit_refill_buys_next_ranked_stock_at_next_close():
+    """EMA exit with refill: the day after an exit, the best-ranked stock not held (above its EMA) is bought at the
+    close with the exited slot's cash; without refill the slot waits for the month-end review."""
+    import numpy as np
+    import pandas as pd
+    import backtest as bt
+    from ema_exit import EmaExitCfg
+    from stoploss_backtest import simulate
+    dates = pd.bdate_range("2021-01-01", "2021-04-30")
+    syms = [f"S{i}" for i in range(6)]
+    close = pd.DataFrame({x: 100 * (1.001 + i / 1000) ** np.arange(len(dates)) for i, x in enumerate(syms)},
+                         index=dates)
+    drop_day = dates[dates > "2021-02-10"][0]
+    close.loc[drop_day:, "S5"] = close.loc[drop_day:, "S5"] * 0.9
+    to = close * 0 + 1e9
+    cfg = bt.Cfg(lookback=5, top_n=2, buffer=3, start="2021-01-01", min_adtv_cr=0.0, cost_bps=0.0)
+    next_day = dates[dates.get_loc(drop_day) + 1]
+    _, _, td = simulate(close, close, close, to, cfg, 0.0, ce=EmaExitCfg(span=5, refill=True))
+    new = td[pd.to_datetime(td["ranking_date"]) == next_day]
+    assert list(new["symbol"]) == ["S3"]                                   # S5 out, S4 held: next best is S3
+    held = td[(pd.to_datetime(td["ranking_date"]) <= next_day)
+              & ((td["exit_rank_date"].isna()) | (pd.to_datetime(td["exit_rank_date"]) > next_day))]
+    assert len(held) == 2                                                  # back to top_n the day after the exit
+    _, _, td0 = simulate(close, close, close, to, cfg, 0.0, ce=EmaExitCfg(span=5))
+    assert not (pd.to_datetime(td0["ranking_date"]) == next_day).any()    # default: waits for month-end
+
+
+def test_profit_spread_reinvestment_splits_net_profit_across_all_holdings():
+    """profit_spread: an exit's capital goes to the new entrant; its net profit is split equally across ALL holdings
+    (entrant included). exits_only gives the entrant everything. With no costs, equity is the same on the review."""
+    import numpy as np
+    import pandas as pd
+    import backtest as bt
+    from stoploss_backtest import simulate
+    dates = pd.bdate_range("2021-01-01", "2021-03-31")
+    t = np.arange(len(dates))
+    a = np.where(dates <= "2021-02-15", 1.01 ** t, 1.01 ** (dates <= "2021-02-15").sum())        # rises, then flat
+    c = np.where(dates <= "2021-02-19", 1.0, 1.03 ** np.maximum(t - (dates <= "2021-02-19").sum() + 1, 0))
+    close = pd.DataFrame({"A": 100 * a, "B": 100 * 1.005 ** t, "C": 100 * c, "D": 100 * 1.0001 ** t}, index=dates)
+    to = close * 0 + 1e9
+    cfg = bt.Cfg(lookback=5, top_n=2, buffer=2, start="2021-01-01", min_adtv_cr=0.0, cost_bps=0.0)
+    r_s, _, td_s = simulate(close, close, close, to, cfg, 0.0, reinvest="profit_spread")
+    r_e, _, td_e = simulate(close, close, close, to, cfg, 0.0, reinvest="exits_only")
+    feb = pd.Timestamp("2021-02-26")
+    a_exit = td_s[(td_s["symbol"] == "A") & (pd.to_datetime(td_s["exit_rank_date"]) == feb)]
+    assert len(a_exit) == 1
+    profit = 0.5 * close.at[feb, "A"] / close.at[pd.Timestamp("2021-01-29"), "A"] - 0.5
+    assert profit > 0
+    log = td_s.attrs["spread_log"].set_index("date").loc[feb.date()]
+    assert abs(log["net_pnl"] - profit) < 1e-9 and abs(log["spread"] - profit) < 1e-9
+    assert log["holdings"] == 2 and abs(log["per_holding"] - profit / 2) < 1e-9
+    c_s = td_s[(td_s["symbol"] == "C") & (pd.to_datetime(td_s["ranking_date"]) == feb)].iloc[0]
+    c_e = td_e[(td_e["symbol"] == "C") & (pd.to_datetime(td_e["ranking_date"]) == feb)].iloc[0]
+    assert abs(c_s["invested"] - 0.5) < 1e-9                         # capital only (its profit share is a top-up)
+    assert abs(c_e["invested"] - (0.5 + profit)) < 1e-9              # exits_only: everything to the entrant
+    eq_s, eq_e = (1 + r_s).cumprod(), (1 + r_e).cumprod()
+    assert abs(eq_s[feb] - eq_e[feb]) < 1e-12                        # same money, split differently
+
+
+def test_ema_exit_entry_needs_close_above_an_existing_ema():
+    """EMA rule entries: a stock is bought only when its close is at or above its EMA, and never before it has enough
+    history for the EMA to exist (e.g. 200 days for EMA 200)."""
+    import numpy as np
+    import pandas as pd
+    import backtest as bt
+    from ema_exit import EmaExitCfg, ema_entry_block, ema_exit
+    from stoploss_backtest import simulate
+    c = pd.DataFrame({"A": [10.0, 11, 12, 13, 12.0], "B": [np.nan, np.nan, 5.0, 6.0, 7.0]})
+    ema, _ = ema_exit(c, EmaExitCfg(span=3))
+    blk = ema_entry_block(c, ema)
+    assert list(blk["A"]) == [True, True, False, False, True]          # no EMA yet, then above, then below
+    assert list(blk["B"]) == [True, True, True, True, False]           # B's EMA needs 3 closes: day 5
+
+    dates = pd.bdate_range("2021-01-01", "2021-06-30")
+    syms = [f"S{i}" for i in range(6)]
+    close = pd.DataFrame({x: 100 * (1.001 + i / 1000) ** np.arange(len(dates)) for i, x in enumerate(syms)},
+                         index=dates)
+    close.loc[: dates[59], "S5"] = np.nan                               # S5 (fastest riser) lists on day 61
+    to = close * 0 + 1e9
+    cfg = bt.Cfg(lookback=5, top_n=2, buffer=2, start="2021-01-01", min_adtv_cr=0.0, cost_bps=0.0)
+    _, _, td0 = simulate(close, close, close, to, cfg, 0.0)                    # rank only: S5 bought end-April
+    assert pd.Timestamp(td0[td0["symbol"] == "S5"]["buy_date"].iloc[0]) < dates[60 + 49]
+    _, _, td = simulate(close, close, close, to, cfg, 0.0, ce=EmaExitCfg(span=50, rank_exit=True))
+    s5 = td[td["symbol"] == "S5"]
+    assert len(s5) and (pd.to_datetime(s5["buy_date"]) >= dates[60 + 49]).all()   # only once EMA 50 exists
+
+
+def test_sip_monthly_instalments_step_up_and_money_value():
+    """Monthly SIP: one instalment at every month-end after the start, 12 at the first amount and then step_up more;
+    the money is invested (cash stays near zero) and returns stay time-weighted (prices flat -> no return)."""
+    import numpy as np
+    import pandas as pd
+    import backtest as bt
+    from stoploss_backtest import SipCfg, simulate
+    dates = pd.bdate_range("2020-01-01", "2021-12-31")
+    syms = [f"S{i}" for i in range(6)]
+    close = pd.DataFrame({x: 100 * (1.0005 + i / 2000) ** np.arange(len(dates)) for i, x in enumerate(syms)},
+                         index=dates)
+    to = close * 0 + 1e9
+    cfg = bt.Cfg(lookback=5, top_n=3, buffer=4, start="2020-02-03", min_adtv_cr=0.0, cost_bps=0.0)
+    for reinvest, review in (("equal_weight", 0), ("exits_only", 0), ("exits_only", 91)):
+        c = bt.Cfg(**{**cfg.__dict__, "review_days": review})
+        ret, _, td = simulate(close, close, close, to, c, 0.0, reinvest=reinvest, sip=SipCfg(amount=0.01, step_up=0.1))
+        log = td.attrs["sip_log"]
+        assert len(log) == 23                                           # start 3 Feb 2020: Feb 2020 .. Dec 2021
+        pre = td.attrs["infuse_money"].loc[:"2020-02-02"]                   # money before the start date, if any
+        a0 = 0.01 * (pre.iloc[-1] if len(pre) else 1.0)                    # 1% of the money at the start date
+        assert np.allclose(log["amount"][:12], a0) and np.allclose(log["amount"][12:], a0 * 1.1)
+        assert pd.Timestamp(log["date"].iloc[0]) == pd.Timestamp("2020-02-28")   # first month-end after the start
+        money = td.attrs["infuse_money"]
+        growth = (1 + ret.loc[money.index]).prod()
+        # money at the end = time-weighted growth of the start + each instalment's growth since it arrived
+        part = sum(a * (1 + ret.loc[pd.Timestamp(dd):]).iloc[1:].prod() for dd, a in zip(log["date"], log["amount"]))
+        assert abs(money.iloc[-1] - (money.iloc[0] / (1 + ret.iloc[0]) * growth + part)) < 1e-6, reinvest
+    assert "sip_log" not in simulate(close, close, close, to, cfg, 0.0)[2].attrs

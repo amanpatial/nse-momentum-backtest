@@ -246,7 +246,8 @@ SPLIT_RATIOS = [1/2, 1/3, 1/4, 1/5, 1/10, 2/3, 3/4]  # price ratio on ex-date: s
 INDEX_TICKERS = {"nifty50": "^NSEI", "nifty500": "^CRSLDX",
                  # same indices with the full Yahoo history (Nifty 50 from Sep 2007, Nifty 500 from Sep 2005), for the
                  # long TradingView dataset; separate cache files so the 2015+ results of the other datasets don't move
-                 "nifty50_long": "^NSEI", "nifty500_long": "^CRSLDX"}
+                 "nifty50_long": "^NSEI", "nifty500_long": "^CRSLDX",
+                 "india_vix": "^INDIAVIX"}   # India VIX (from Mar 2008), prices the Nifty put hedge (hedge.py)
 
 
 def index_csv(name: str) -> pathlib.Path:
@@ -254,15 +255,62 @@ def index_csv(name: str) -> pathlib.Path:
     return paths.DATA_DIR / f"{name}_index.csv"
 
 
+def load_nifty50_tv(name: str = "nifty50_long") -> pd.Series:
+    """Nifty 50 daily closes from the TradingView export (data/external/nifty50_tradingview.csv, from 1990).
+    Preferred over Yahoo: same closes, but Yahoo misses ~39 trading days since 2007 and starts only in Sep 2007.
+    "nifty50" keeps the 2015+ window of the Yahoo cache it replaces (EMA warm-up from 2015, as before);
+    "nifty50_long" returns the full history."""
+    df = pd.read_csv(paths.NIFTY50_TV_CSV, usecols=["time", "close"], parse_dates=["time"])
+    close = df.set_index("time")["close"].dropna().sort_index()
+    close.index = close.index.normalize()
+    close = close[~close.index.duplicated(keep="last")]
+    if name == "nifty50":
+        close = close.loc["2015-01-01":]
+    return close.rename(name).rename_axis("date")
+
+
+# World index database (world_import.py), local currency or US dollars:
+# load_index("world:US S&P 500") / load_index("worldusd:Japan Nikkei 225"); "<prefix>equal_weight" = the average daily
+# return of every index priced that day, as an index (rebased to 100)
+WORLD_PREFIX, WORLD_USD_PREFIX = "world:", "worldusd:"
+EQUAL_WEIGHT = "equal_weight"
+WORLD_EQUAL_WEIGHT = WORLD_PREFIX + EQUAL_WEIGHT
+
+
+def load_world_index(name: str) -> pd.Series:
+    """Daily closes of one world index or of the equal-weight average (see WORLD_PREFIX), from the price CSV that
+    world_import.py writes (data/world_indices_prices.csv, or data/world_indices_usd_prices.csv for "worldusd:")."""
+    usd = name.startswith(WORLD_USD_PREFIX)
+    src = paths.PRICES_WORLD_USD if usd else paths.PRICES_WORLD
+    if not src.exists():
+        raise FileNotFoundError(f"{src} not found: run `python world_import.py`")
+    df = pd.read_csv(src, usecols=["Date", "Ticker", "Close"], parse_dates=["Date"])
+    px = df.pivot(index="Date", columns="Ticker", values="Close").sort_index()
+    ticker = name.split(":", 1)[1]
+    if ticker == EQUAL_WEIGHT:
+        close = 100 * (1 + px.pct_change(fill_method=None).mean(axis=1).fillna(0.0)).cumprod()
+    else:
+        if ticker not in px:
+            raise ValueError(f"unknown world index {ticker!r}")
+        close = px[ticker].dropna()
+    return close.rename(name).rename_axis("date")
+
+
 def load_index(name: str = "nifty500", refresh: bool = False) -> pd.Series:
     """Daily closes of an index ("nifty50" or "nifty500") from the local cache; download if missing or refresh.
-    Needs yfinance for the download (pip install yfinance)."""
+    Needs yfinance for the download (pip install yfinance). Names starting with "world:" read the world index
+    database instead (load_world_index)."""
+    if name.startswith((WORLD_PREFIX, WORLD_USD_PREFIX)):
+        return load_world_index(name)
     if name not in INDEX_TICKERS:
         raise ValueError(f"index must be one of {list(INDEX_TICKERS)}, got {name!r}")
+    if name in ("nifty50", "nifty50_long") and paths.NIFTY50_TV_CSV.exists():
+        return load_nifty50_tv(name)
     f = index_csv(name)
     if refresh or not f.exists():
         import yfinance as yf
-        d = yf.download(INDEX_TICKERS[name], start="2004-01-01" if name.endswith("_long") else "2015-01-01",
+        d = yf.download(INDEX_TICKERS[name], start="2004-01-01" if name.endswith("_long") or name == "india_vix"
+                        else "2015-01-01",
                         auto_adjust=False, progress=False)
         close = d["Close"].squeeze().dropna()
         close.index = pd.to_datetime(close.index).tz_localize(None).normalize()

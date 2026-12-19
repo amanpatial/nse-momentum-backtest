@@ -41,16 +41,26 @@ class Cfg:
     vol_freq: str = "daily"    # volatility measure: "daily" / "weekly" (5-trading-day) return std over vol_window
                                # trading days, or "tv_month" / "tv_week": TradingView screener "Volatility M / W"
                                # (mean daily (high-low)/low % over 30 / 7 calendar days; vol_window ignored)
+    vol_exit: bool = True      # True: a holding that becomes too volatile is sold at the review. False: the
+                               # volatility filter blocks NEW entries only; holdings stay ranked (rank/buffer rule)
     segment: str = "all"       # size segment to trade: "all", "large", "mid" or "small"
     segment_method: str = "official"  # "official": today's NSE Nifty 100 / Midcap 150 / Smallcap 250
                                       # lists (look-ahead bias); "liquidity": rank by 20d traded value
                                       # at each review, top 100 / next 150 / rest (point-in-time)
+    vr_min: float = 0.0        # volume filter for NEW entries: buy only if avg volume over vr_short days /
+                               # avg over vr_long days > vr_min (0 = off; V1 1.0, V2 1.2, V3 1.5). Holdings exempt.
+    vr_short: int = 20         # trading days, short volume average
+    vr_long: int = 60          # trading days, long volume average (includes the short window)
+    vr_max_rank: int = 0       # new entries must also rank within this overall ROC rank (0 = any rank)
     market_ema: int = 0        # market filter: hold cash while the index closes below its N-day EMA (0 = off)
     market_index: str = "nifty50"   # index for the filter: "nifty50" or "nifty500"
     market_check: str = "daily"     # "daily": act the day after any close below/above the EMA;
                                     # "monthly": only check at the reviews (month-end or every review_days)
     cash_rate: float = 0.06    # annual return on cash while out of the market (deposit / liquid fund)
+    cash_source: str = ""      # "" = cash earns cash_rate; "us_tbill" = the daily 13-week US T-bill yield (fx.tbill_daily)
     cost_bps: float = 40.0     # per unit of one-way turnover (fees+STT+impact)
+    exclude: str = ""          # symbols left out of the universe, joined by "|" (e.g. world indices in high-inflation
+                               # currencies); they are never ranked and leave the benchmarks too. "" = keep all
     start: str = "2016-04-01"
     end: str | None = None
 
@@ -237,11 +247,13 @@ def market_on(dates: pd.DatetimeIndex, close: pd.Series, cfg: Cfg) -> pd.Series:
 
 
 def ranked_eligible(d, sig: pd.DataFrame, adtv: pd.DataFrame, px: pd.DataFrame,
-                    vol: pd.DataFrame | None, cfg: Cfg) -> pd.Series:
+                    vol: pd.DataFrame | None, cfg: Cfg, held=None) -> pd.Series:
     """Eligible stocks on review date d, sorted by signal (best first).
     Eligible = priced on d, has a signal, 20d ADTV >= min_adtv_cr, and (if the volatility filter
     is on) trailing vol <= the max_vol_pctile percentile of the liquid stocks' vol on d, and in
-    cfg.segment (if not "all"). A holding that fails a filter is no longer eligible, so it is sold."""
+    cfg.segment (if not "all"). A holding that fails a filter is no longer eligible, so it is sold.
+    held: current holdings; with cfg.vol_exit False they skip the volatility test (all other tests still
+    apply), so they keep their rank among the low-volatility stocks and follow the rank/buffer rule."""
     s = sig.loc[d]
     ok = (adtv.loc[d] >= cfg.min_adtv_cr) & s.notna() & px.loc[d].notna()
     seg = in_segment(d, adtv, px, cfg)
@@ -250,7 +262,10 @@ def ranked_eligible(d, sig: pd.DataFrame, adtv: pd.DataFrame, px: pd.DataFrame,
     if vol is not None and cfg.max_vol_pctile < 1.0:
         v = vol.loc[d]
         cap = v[ok].quantile(cfg.max_vol_pctile)
-        ok &= v.notna() & (v <= cap)
+        calm = v.notna() & (v <= cap)
+        if not cfg.vol_exit and held:
+            calm |= v.index.isin(list(held))
+        ok &= calm
     return s[ok].sort_values(ascending=False)
 
 
@@ -280,12 +295,14 @@ def ineligible_reason(d, sym: str, sig: pd.DataFrame, adtv: pd.DataFrame, px: pd
     return EXIT_INELIGIBLE
 
 
-def select_holdings(held: set, ranked: list, top_n: int, buffer: int) -> list:
+def select_holdings(held: set, ranked: list, top_n: int, buffer: int, entry_ok: set | None = None) -> list:
     """Monthly churn with a buffer band.
     ranked: eligible symbols, best first (rank 1 = best 3M return).
     1. Keep every current holding whose rank is within `buffer` (ranks 21-30 get time to
        come back); sell holdings ranked below `buffer` or no longer eligible/priced.
     2. Fill vacancies up to `top_n` with the best-ranked stocks not already held.
+    entry_ok: if given, only these symbols may be bought as new entries (e.g. the volume filter); a slot with
+    no qualifying stock stays empty. Current holdings are never tested against it.
     First month (nothing held) = plain top_n. Never holds more than top_n."""
     rank = {s: i + 1 for i, s in enumerate(ranked)}
     keep = [s for s in held if rank.get(s, 10**9) <= buffer]
@@ -294,9 +311,44 @@ def select_holdings(held: set, ranked: list, top_n: int, buffer: int) -> list:
     for s in ranked:
         if len(keep) >= top_n:
             break
-        if s not in keep:
+        if s not in keep and (entry_ok is None or s in entry_ok):
             keep.append(s)
     return keep
+
+
+def load_volume(db_path):
+    """Split/bonus-adjusted daily volume (shares) as a date x symbol table (for the volume-ratio entry filter)."""
+    con = duckdb.connect(str(db_path), read_only=True)
+    df = con.execute("select date, symbol, adj_volume from ohlc").df()
+    con.close()
+    return df.pivot(index="date", columns="symbol", values="adj_volume").sort_index()
+
+
+def volume_ratio(volume: pd.DataFrame, cfg: Cfg) -> pd.DataFrame:
+    """avg volume of the last vr_short trading days / avg of the last vr_long (both up to and including the date).
+    Needs 80% of each window; a zero long average gives NaN (fails the filter)."""
+    short = volume.rolling(cfg.vr_short, min_periods=int(cfg.vr_short * 0.8)).mean()
+    long_ = volume.rolling(cfg.vr_long, min_periods=int(cfg.vr_long * 0.8)).mean()
+    return short / long_.where(long_ > 0)
+
+
+def entry_allowed(d, ranked: pd.Series, vr: pd.DataFrame | None, cfg: Cfg) -> set | None:
+    """Symbols that may be bought as NEW entries on review date d (None = no entry filter).
+    ranked: ranked_eligible output. Volume ratio must be > cfg.vr_min; with vr_max_rank also rank <= vr_max_rank."""
+    if vr is None or not cfg.vr_min:
+        return None
+    syms = ranked.index if not cfg.vr_max_rank else ranked.index[:cfg.vr_max_rank]
+    v = vr.loc[d].reindex(syms) if d in vr.index else pd.Series(np.nan, index=syms)
+    return set(v.index[v > cfg.vr_min])
+
+
+def entry_volume(volume: pd.DataFrame | None, index: pd.DatetimeIndex, cfg: Cfg) -> pd.DataFrame | None:
+    """Volume-ratio table aligned to the price dates, or None when the filter is off."""
+    if not cfg.vr_min:
+        return None
+    if volume is None:
+        raise ValueError("cfg.vr_min > 0 (volume entry filter) needs daily volume (pass volume=, see load_volume)")
+    return volume_ratio(volume, cfg).reindex(index)
 
 
 def load_high_low(db_path):
@@ -308,12 +360,44 @@ def load_high_low(db_path):
             df.pivot(index="date", columns="symbol", values="adj_low").sort_index())
 
 
+def days_per_year(index: pd.DatetimeIndex) -> int:
+    """Rows per year of a daily calendar, for annualising: 261 for a weekday calendar (world indices: every
+    Monday-Friday, holidays filled), else 252 (exchange trading days)."""
+    years = pd.Series(1, index=index).groupby(index.year).size()
+    full = years.iloc[1:-1] if len(years) > 2 else years
+    return 261 if len(full) and full.median() >= 258 else 252
+
+
+def cash_daily(cfg: Cfg, index: pd.DatetimeIndex) -> pd.Series:
+    """Daily return of cash on each date: cfg.cash_rate, or the US T-bill yield when cfg.cash_source = "us_tbill"."""
+    if cfg.cash_source == "us_tbill":
+        import fx
+        return fx.tbill_daily(index)
+    return pd.Series((1 + cfg.cash_rate) ** (1 / days_per_year(index)) - 1, index=index)
+
+
+def restrict(cfg: Cfg, *frames):
+    """The date x symbol tables without the symbols in cfg.exclude and without dates after cfg.end (so a run, its
+    trades and open positions stop on that date); None passes through. A tuple in the same order."""
+    out = set(filter(None, cfg.exclude.split("|")))
+    res = []
+    for f in frames:
+        if f is not None and out:
+            f = f.drop(columns=[c for c in f.columns if c in out])
+        if f is not None and cfg.end:
+            f = f.loc[:pd.Timestamp(cfg.end)]
+        res.append(f)
+    return tuple(res)
+
+
 def run(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg, index_close: pd.Series | None = None,
-        high: pd.DataFrame | None = None, low: pd.DataFrame | None = None):
+        high: pd.DataFrame | None = None, low: pd.DataFrame | None = None, volume: pd.DataFrame | None = None):
     """Run the momentum backtest (reviews at month-end or every cfg.review_days days); return daily net/gross/benchmark returns and positions.
     With cfg.market_ema > 0 the portfolio moves to cash (earning cfg.cash_rate) while the market filter is
-    off; index_close overrides the cached index (used by tests)."""
+    off; index_close overrides the cached index (used by tests). volume is needed only with cfg.vr_min > 0."""
+    px, to, high, low, volume = restrict(cfg, px, to, high, low, volume)
     px_f, sig, adtv, vol = signals(px, to, cfg, high, low)
+    vr = entry_volume(volume, px.index, cfg)
     ret = px_f.pct_change(fill_method=None)
 
     reb = review_dates(px.index, cfg)
@@ -324,12 +408,13 @@ def run(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg, index_close: pd.Series | N
         seg = in_segment(d, adtv, px, cfg)
         if seg is not None:
             members.loc[d] = seg.astype(float)
-        s = ranked_eligible(d, sig, adtv, px, vol, cfg)
+        s = ranked_eligible(d, sig, adtv, px, vol, cfg, held)
         if len(s) < cfg.buffer:
             continue
-        held = set(select_holdings(held, list(s.index), cfg.top_n, cfg.buffer))
+        held = set(select_holdings(held, list(s.index), cfg.top_n, cfg.buffer, entry_allowed(d, s, vr, cfg)))
         w.loc[d] = 0.0
-        w.loc[d, list(held)] = 1.0 / len(held)  # equal weight, reset each month-end
+        if held:
+            w.loc[d, list(held)] = 1.0 / len(held)  # equal weight, reset each month-end
     pos = w.ffill().fillna(0.0).shift(1).fillna(0.0)  # trade the day after signal
     first = (pos.abs().sum(axis=1) > 0).idxmax() if pos.abs().values.any() else px.index[0]  # first position
 
@@ -340,7 +425,7 @@ def run(px: pd.DataFrame, to: pd.DataFrame, cfg: Cfg, index_close: pd.Series | N
             index_close = ingest.load_index(cfg.market_index)
         on = market_on(px.index, index_close, cfg).shift(1, fill_value=True)   # act the day after the signal
         pos = pos.mul(on.astype(float), axis=0)
-        cash = (1.0 - pos.sum(axis=1)).clip(lower=0.0) * ((1 + cfg.cash_rate) ** (1 / 252) - 1)
+        cash = (1.0 - pos.sum(axis=1)).clip(lower=0.0) * cash_daily(cfg, px.index)
 
     gross = (pos * ret.fillna(0.0)).sum(axis=1) + cash
     turn = pos.diff().abs().sum(axis=1).fillna(0.0)
@@ -372,9 +457,11 @@ def buy_and_hold(px: pd.DataFrame, idx: pd.DatetimeIndex) -> pd.Series:
     return value.pct_change().reindex(idx)
 
 
-def stats(r: pd.Series, ann: int = 252) -> dict:
-    """CAGR, annualised volatility, Sharpe (rf=0) and max drawdown of a daily return series."""
+def stats(r: pd.Series, ann: int | None = None) -> dict:
+    """CAGR, annualised volatility, Sharpe (rf=0) and max drawdown of a daily return series.
+    ann = rows per year (default: days_per_year of the series' dates)."""
     r = r.dropna()
+    ann = ann or days_per_year(r.index)
     eq = (1 + r).cumprod()
     vol = r.std() * np.sqrt(ann)
     return {
@@ -417,11 +504,12 @@ def year_end_values(out: pd.DataFrame, capital_cr: float = 1.0) -> pd.DataFrame:
 def report(out: pd.DataFrame, cfg: Cfg) -> dict:
     """Summary dict (config, period, stats per return series, Rs 1 cr outcome, turnover) for JSON."""
     final = year_end_values(out).iloc[-1]
+    ann = days_per_year(out.index)
     return {
         "config": asdict(cfg),
         "period": {"start": str(out.index[0].date()), "end": str(out.index[-1].date()),
-                   "years": round(len(out) / 252, 2)},
+                   "years": round(len(out) / ann, 2)},
         **{name: stats(out[col]) for col, name in RET_COLS.items()},
         "rs_1cr_becomes_cr": {k: round(float(v), 2) for k, v in final.items()},
-        "avg_annual_turnover_x": float(out["turnover"].mean() * 252),
+        "avg_annual_turnover_x": float(out["turnover"].mean() * ann),
     }
